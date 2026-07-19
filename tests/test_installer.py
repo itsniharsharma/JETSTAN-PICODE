@@ -1,0 +1,158 @@
+"""Tests for jetstan_agent.installer.
+
+Every OS-level call (subprocess, chown, pwd/grp lookups, root check) is
+mocked -- this dev environment has no real systemd/useradd/root to test
+against. Path constants are redirected under tmp_path so the parts of
+the installer that really do touch the filesystem (mkdir, atomic writes)
+exercise real, portable file I/O instead of hardcoded /etc, /opt paths.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+from jetstan_agent import installer
+
+
+def _completed(command: list[str], returncode: int = 0, stdout: str = "") -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(args=command, returncode=returncode, stdout=stdout, stderr="")
+
+
+@pytest.fixture
+def rig(tmp_path, mocker):
+    """Patch every OS-facing call and redirect installer paths under tmp_path.
+
+    ``_user_exists``/``_group_exists`` are mocked at the function boundary
+    rather than patching the underlying ``pwd``/``grp`` modules directly:
+    those modules are POSIX-only and don't exist on this (Windows) dev
+    machine, so there's nothing to patch attributes on.
+    """
+    mocker.patch.object(installer, "OPT_DIR", tmp_path / "opt" / "jetstan")
+    mocker.patch.object(installer, "VENV_DIR", tmp_path / "opt" / "jetstan" / "venv")
+    mocker.patch.object(installer, "ETC_DIR", tmp_path / "etc" / "jetstan")
+    mocker.patch.object(installer, "ENV_FILE", tmp_path / "etc" / "jetstan" / "agent.env")
+    mocker.patch.object(installer, "UNIT_PATH", tmp_path / "systemd" / "jetstan-agent.service")
+    (tmp_path / "systemd").mkdir()
+
+    mocker.patch.object(installer.system_checks, "is_root", return_value=True)
+    mocker.patch.object(installer.system_checks, "has_systemd", return_value=True)
+    mocker.patch.object(installer.system_checks, "os_release_pretty_name", return_value="Test OS")
+    mocker.patch.object(installer.system_checks, "architecture", return_value="aarch64")
+    mocker.patch.object(installer, "current_version", return_value="1.0.0")
+
+    mocker.patch.object(installer.shutil, "chown")
+    mocker.patch.object(installer.time, "sleep")
+
+    # No pre-existing system account, by default.
+    user_exists = mocker.patch.object(installer, "_user_exists", return_value=False)
+    group_exists = mocker.patch.object(installer, "_group_exists", return_value=False)
+
+    run_calls: list[list[str]] = []
+
+    def fake_run(command, **kwargs):
+        run_calls.append(command)
+        if command[:2] == ["systemctl", "is-active"]:
+            return _completed(command, stdout="active\n")
+        return _completed(command)
+
+    mocker.patch.object(installer.subprocess, "run", side_effect=fake_run)
+
+    return SimpleNamespace(run_calls=run_calls, user_exists=user_exists, group_exists=group_exists)
+
+
+def test_fresh_install_creates_account_venv_config_and_unit(rig) -> None:
+    result = installer.main()
+
+    assert result == 0
+    assert any(cmd[:1] == ["groupadd"] for cmd in rig.run_calls)
+    assert any(cmd[:1] == ["useradd"] for cmd in rig.run_calls)
+    assert any("venv" in cmd for cmd in rig.run_calls)
+    assert any(cmd[:2] == ["systemctl", "enable"] for cmd in rig.run_calls)
+    assert installer.ENV_FILE.exists()
+    assert installer.UNIT_PATH.exists()
+    assert "ExecStart=" in installer.UNIT_PATH.read_text()
+
+
+def test_fresh_install_skips_verification_with_blank_credentials(rig, caplog) -> None:
+    result = installer.main()
+
+    assert result == 0
+    assert not any(cmd[:2] == ["systemctl", "is-active"] for cmd in rig.run_calls)
+    assert "Skipping startup verification" in caplog.text
+
+
+def test_rerun_is_idempotent_and_does_not_touch_existing_config(rig) -> None:
+    installer.main()
+    first_unit_content = installer.UNIT_PATH.read_text()
+    installer.ENV_FILE.write_text("MQTT_HOST=already-configured.example.com\n")
+    rig.run_calls.clear()
+
+    # Simulate an already-existing account so account creation is skipped.
+    rig.user_exists.return_value = True
+    rig.group_exists.return_value = True
+
+    result = installer.main()
+
+    assert result == 0
+    assert not any(cmd[:1] == ["useradd"] for cmd in rig.run_calls)
+    assert installer.ENV_FILE.read_text() == "MQTT_HOST=already-configured.example.com\n"
+    assert installer.UNIT_PATH.read_text() == first_unit_content
+
+
+def test_existing_config_triggers_real_startup_verification(rig) -> None:
+    installer.ETC_DIR.mkdir(parents=True)
+    installer.ENV_FILE.write_text("MQTT_HOST=already-configured.example.com\n")
+
+    result = installer.main()
+
+    assert result == 0
+    assert any(cmd[:2] == ["systemctl", "is-active"] for cmd in rig.run_calls)
+
+
+def test_failure_rolls_back_everything_created_this_run(rig, mocker) -> None:
+    # VENV_DIR is never physically created (venv creation is a mocked
+    # subprocess call), so a real spy on rmtree is needed to prove the
+    # rollback step actually fired rather than trivially passing because
+    # the directory was never there to begin with.
+    rmtree_spy = mocker.spy(installer.shutil, "rmtree")
+
+    def fake_run(command, **kwargs):
+        rig.run_calls.append(command)
+        if command[:2] == ["systemctl", "enable"]:
+            return _completed(command, returncode=1, stdout="")
+        return _completed(command)
+
+    mocker.patch.object(installer.subprocess, "run", side_effect=fake_run)
+
+    result = installer.main()
+
+    assert result == 1
+    assert not installer.ENV_FILE.exists()
+    assert not installer.UNIT_PATH.exists()
+    assert not installer.ETC_DIR.exists()
+    rmtree_spy.assert_any_call(installer.VENV_DIR, ignore_errors=True)
+    assert any(cmd[:1] == ["userdel"] for cmd in rig.run_calls)
+
+
+def test_missing_root_fails_before_touching_anything(rig) -> None:
+    installer.system_checks.is_root.return_value = False
+
+    result = installer.main()
+
+    assert result == 1
+    assert not installer.ENV_FILE.exists()
+
+
+def test_rollback_stack_unwinds_in_reverse_order_and_survives_errors() -> None:
+    order: list[str] = []
+    stack = installer._RollbackStack()
+    stack.push("first", lambda: order.append("first"))
+    stack.push("second", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    stack.push("third", lambda: order.append("third"))
+
+    stack.unwind()
+
+    assert order == ["third", "first"]

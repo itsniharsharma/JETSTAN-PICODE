@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jetstan-agent"
+version = "0.1.0"
+description = "Production-grade OTA agent for Linux-based vehicles — MQTT communication backbone."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+    { name = "Nihar Sharma" },
+]
+keywords = ["ota", "mqtt", "embedded", "automotive", "raspberry-pi"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: System :: Networking",
+]
+dependencies = [
+    "paho-mqtt>=2.1.0,<3.0.0",
+    "python-dotenv>=1.0.0,<2.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-mock>=3.14.0",
+]
+
+[project.scripts]
+jetstan-agent = "jetstan_agent.cli:main"
+jetstan-agent-install = "jetstan_agent.installer:main"
+jetstan-agent-uninstall = "jetstan_agent.uninstaller:main"
+
+[project.urls]
+Repository = "https://github.com/PICODE-Labs/JETSTAN-PICODE"
+
+[tool.setuptools.packages.find]
+include = ["jetstan_agent*"]
+
+[tool.setuptools.package-data]
+"jetstan_agent.templates" = ["*.template", "*.example"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

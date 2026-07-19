@@ -1,0 +1,2 @@
+include jetstan_agent/templates/*.template
+include jetstan_agent/templates/*.example
