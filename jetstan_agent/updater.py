@@ -13,12 +13,15 @@ import logging
 import os
 import subprocess
 import sys
+import time
 from importlib.metadata import PackageNotFoundError, version
 
 logger = logging.getLogger(__name__)
 
 _PACKAGE_NAME = "jetstan-agent"
 _PIP_TIMEOUT_SECONDS = 300
+_MAX_ATTEMPTS = 6
+_RETRY_DELAY_SECONDS = 20
 
 
 def current_version() -> str | None:
@@ -34,6 +37,12 @@ def apply_update(target_version: str | None) -> bool:
 
     Idempotent against retained/duplicate MQTT messages: if the requested
     version matches what's already installed, this is a no-op.
+
+    A freshly-published version can take a little while to show up in the
+    package index (TestPyPI especially), so a single failed attempt isn't
+    treated as final: retries with a fixed delay before giving up. This
+    runs on a background thread (see message_router.py), so blocking here
+    for a couple of minutes doesn't affect the MQTT connection.
     """
     installed = current_version()
     if target_version and target_version == installed:
@@ -41,9 +50,29 @@ def apply_update(target_version: str | None) -> bool:
         return False
 
     package_spec = f"{_PACKAGE_NAME}=={target_version}" if target_version else _PACKAGE_NAME
-    command = [sys.executable, "-m", "pip", "install", "--upgrade", package_spec]
-
     logger.info("Upgrading %s (currently %s)...", package_spec, installed)
+
+    for attempt in range(1, _MAX_ATTEMPTS + 1):
+        if _run_pip_upgrade(package_spec):
+            logger.info("Upgrade to %s succeeded.", package_spec)
+            return True
+
+        if attempt < _MAX_ATTEMPTS:
+            logger.warning(
+                "Attempt %d/%d failed; retrying in %ds (package index may still be propagating)...",
+                attempt,
+                _MAX_ATTEMPTS,
+                _RETRY_DELAY_SECONDS,
+            )
+            time.sleep(_RETRY_DELAY_SECONDS)
+
+    logger.error("Upgrade to %s failed after %d attempts.", package_spec, _MAX_ATTEMPTS)
+    return False
+
+
+def _run_pip_upgrade(package_spec: str) -> bool:
+    """Run a single pip upgrade attempt. Returns True on success."""
+    command = [sys.executable, "-m", "pip", "install", "--no-input", "--upgrade", package_spec]
     try:
         result = subprocess.run(
             command,
@@ -53,15 +82,14 @@ def apply_update(target_version: str | None) -> bool:
             check=False,
         )
     except subprocess.TimeoutExpired:
-        logger.error("Upgrade timed out after %ds.", _PIP_TIMEOUT_SECONDS)
+        logger.error("Upgrade attempt timed out after %ds.", _PIP_TIMEOUT_SECONDS)
         return False
 
     logger.debug("pip stdout: %s", result.stdout)
     if result.returncode != 0:
-        logger.error("Upgrade failed (exit %d): %s", result.returncode, result.stderr)
+        logger.error("pip failed (exit %d): %s", result.returncode, result.stderr)
         return False
 
-    logger.info("Upgrade to %s succeeded.", package_spec)
     return True
 
 

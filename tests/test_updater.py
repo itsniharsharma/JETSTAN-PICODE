@@ -44,9 +44,27 @@ def test_apply_update_without_version_uses_unpinned_upgrade(mocker) -> None:
     assert run.call_args.args[0][-1] == "jetstan-agent"
 
 
-def test_apply_update_returns_false_on_pip_failure(mocker) -> None:
+def test_apply_update_retries_then_succeeds(mocker) -> None:
     mocker.patch("jetstan_agent.updater.current_version", return_value="1.2.3")
-    mocker.patch(
+    sleep = mocker.patch("jetstan_agent.updater.time.sleep")
+    run = mocker.patch(
+        "jetstan_agent.updater.subprocess.run",
+        side_effect=[
+            subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="not found yet"),
+            subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="not found yet"),
+            subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
+        ],
+    )
+
+    assert updater.apply_update("1.3.0") is True
+    assert run.call_count == 3
+    assert sleep.call_count == 2
+
+
+def test_apply_update_returns_false_after_exhausting_retries(mocker) -> None:
+    mocker.patch("jetstan_agent.updater.current_version", return_value="1.2.3")
+    sleep = mocker.patch("jetstan_agent.updater.time.sleep")
+    run = mocker.patch(
         "jetstan_agent.updater.subprocess.run",
         return_value=subprocess.CompletedProcess(
             args=[], returncode=1, stdout="", stderr="network unreachable"
@@ -54,10 +72,13 @@ def test_apply_update_returns_false_on_pip_failure(mocker) -> None:
     )
 
     assert updater.apply_update("1.3.0") is False
+    assert run.call_count == updater._MAX_ATTEMPTS
+    assert sleep.call_count == updater._MAX_ATTEMPTS - 1
 
 
-def test_apply_update_returns_false_on_timeout(mocker) -> None:
+def test_apply_update_treats_timeout_as_a_failed_attempt(mocker) -> None:
     mocker.patch("jetstan_agent.updater.current_version", return_value="1.2.3")
+    mocker.patch("jetstan_agent.updater.time.sleep")
     mocker.patch(
         "jetstan_agent.updater.subprocess.run",
         side_effect=subprocess.TimeoutExpired(cmd="pip", timeout=300),

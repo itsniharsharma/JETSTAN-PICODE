@@ -1,9 +1,29 @@
 """Tests for jetstan_agent.message_router."""
 
+import builtins
 import json
 import logging
 
-from jetstan_agent.message_router import route_message
+from jetstan_agent.message_router import (
+    _apply_update_and_restart,
+    _load_custom_handlers,
+    route_message,
+)
+
+
+class _ImmediateThread:
+    """Stand-in for threading.Thread that runs the target synchronously.
+
+    Keeps tests going through the real route_message() -> spawn-a-thread
+    path, without needing real concurrency or thread joins in a test.
+    """
+
+    def __init__(self, target, args=(), daemon=None) -> None:
+        self._target = target
+        self._args = args
+
+    def start(self) -> None:
+        self._target(*self._args)
 
 
 def test_hello_command_is_logged(caplog) -> None:
@@ -28,6 +48,8 @@ def test_heartbeat_command_is_logged(caplog) -> None:
 
 
 def test_ota_available_logs_update_and_version(caplog, mocker) -> None:
+    # Real threading here: this only checks the synchronous log lines that
+    # happen before the background thread is even spawned.
     mocker.patch("jetstan_agent.message_router.updater.apply_update", return_value=False)
 
     with caplog.at_level(logging.INFO):
@@ -37,7 +59,19 @@ def test_ota_available_logs_update_and_version(caplog, mocker) -> None:
     assert "Version: 1.2.3" in caplog.text
 
 
+def test_ota_available_spawns_a_background_thread(mocker) -> None:
+    thread_cls = mocker.patch("jetstan_agent.message_router.threading.Thread")
+
+    route_message(json.dumps({"type": "ota.available", "version": "1.2.3"}).encode())
+
+    thread_cls.assert_called_once_with(
+        target=_apply_update_and_restart, args=("1.2.3",), daemon=True
+    )
+    thread_cls.return_value.start.assert_called_once()
+
+
 def test_ota_available_applies_update_and_restarts_on_success(mocker) -> None:
+    mocker.patch("jetstan_agent.message_router.threading.Thread", _ImmediateThread)
     apply_update = mocker.patch(
         "jetstan_agent.message_router.updater.apply_update", return_value=True
     )
@@ -50,6 +84,7 @@ def test_ota_available_applies_update_and_restarts_on_success(mocker) -> None:
 
 
 def test_ota_available_does_not_restart_when_update_not_applied(mocker) -> None:
+    mocker.patch("jetstan_agent.message_router.threading.Thread", _ImmediateThread)
     mocker.patch("jetstan_agent.message_router.updater.apply_update", return_value=False)
     trigger_restart = mocker.patch("jetstan_agent.message_router.updater.trigger_restart")
 
@@ -77,3 +112,24 @@ def test_non_object_json_does_not_raise(caplog) -> None:
         route_message(json.dumps(["not", "an", "object"]).encode())
 
     assert "Expected a JSON object" in caplog.text
+
+
+def test_custom_handler_from_software_package_is_routed(caplog) -> None:
+    """software/handlers.py's CUSTOM_HANDLERS is merged in automatically."""
+    with caplog.at_level(logging.INFO):
+        route_message(json.dumps({"type": "example.ping"}).encode())
+
+    assert "Pong from /software!" in caplog.text
+
+
+def test_load_custom_handlers_returns_empty_dict_when_software_missing(mocker) -> None:
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "software.handlers":
+            raise ImportError("no module named software.handlers")
+        return real_import(name, *args, **kwargs)
+
+    mocker.patch("builtins.__import__", side_effect=fake_import)
+
+    assert _load_custom_handlers() == {}

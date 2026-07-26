@@ -43,6 +43,7 @@ UNIT_PATH = Path("/etc/systemd/system/jetstan-agent.service")
 
 START_VERIFY_TIMEOUT_SECONDS = 15
 START_VERIFY_POLL_SECONDS = 1
+_SUBPROCESS_TIMEOUT_SECONDS = 180
 
 
 class InstallError(RuntimeError):
@@ -190,7 +191,7 @@ def _install_package_into_venv() -> None:
     target_version = current_version()
     spec = f"jetstan-agent=={target_version}" if target_version else "jetstan-agent"
     _run(
-        [str(_venv_python()), "-m", "pip", "install", "--upgrade", spec],
+        [str(_venv_python()), "-m", "pip", "install", "--no-input", "--upgrade", spec],
         f"install {spec} into venv",
     )
 
@@ -258,6 +259,7 @@ def _verify_running() -> None:
             capture_output=True,
             text=True,
             check=False,
+            timeout=10,
         )
         if result.stdout.strip() == "active":
             logger.info("Service is active and running.")
@@ -269,6 +271,7 @@ def _verify_running() -> None:
         capture_output=True,
         text=True,
         check=False,
+        timeout=10,
     )
     logger.error(
         "Service did not become active within %ds.\n%s",
@@ -282,7 +285,13 @@ def _run(
     command: list[str], description: str, check: bool = True
 ) -> subprocess.CompletedProcess:
     logger.debug("Running: %s", " ".join(command))
-    result = subprocess.run(command, capture_output=True, text=True)
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, timeout=_SUBPROCESS_TIMEOUT_SECONDS
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise InstallError(f"timed out trying to {description}") from exc
+
     if check and result.returncode != 0:
         raise InstallError(f"failed to {description}: {result.stderr.strip()}")
     return result

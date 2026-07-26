@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 STATE_DIR = Path("/var/lib/jetstan")
 CACHE_DIR = Path("/var/cache/jetstan")
 RUNTIME_DIR = Path("/run/jetstan")
+_SUBPROCESS_TIMEOUT_SECONDS = 60
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -87,7 +88,9 @@ def main(argv: list[str] | None = None) -> int:
 
 def _run(command: list[str], check: bool = True) -> subprocess.CompletedProcess:
     logger.debug("Running: %s", " ".join(command))
-    return subprocess.run(command, capture_output=True, text=True, check=check)
+    return subprocess.run(
+        command, capture_output=True, text=True, check=check, timeout=_SUBPROCESS_TIMEOUT_SECONDS
+    )
 
 
 if __name__ == "__main__":

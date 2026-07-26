@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jetstan-agent"
-version = "0.1.0"
+version = "0.1.11"
 description = "Production-grade OTA agent for Linux-based vehicles — MQTT communication backbone."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -25,6 +25,8 @@ classifiers = [
 dependencies = [
     "paho-mqtt>=2.1.0,<3.0.0",
     "python-dotenv>=1.0.0,<2.0.0",
+    "fastapi>=0.110.0,<1.0.0",
+    "uvicorn>=0.29.0,<1.0.0",
 ]
 
 [project.optional-dependencies]
@@ -42,10 +44,11 @@ jetstan-agent-uninstall = "jetstan_agent.uninstaller:main"
 Repository = "https://github.com/PICODE-Labs/JETSTAN-PICODE"
 
 [tool.setuptools.packages.find]
-include = ["jetstan_agent*"]
+include = ["jetstan_agent*", "software*"]
 
 [tool.setuptools.package-data]
 "jetstan_agent.templates" = ["*.template", "*.example"]
+"software.frontend" = ["*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

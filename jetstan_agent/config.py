@@ -24,6 +24,7 @@ DEFAULT_PORT = 8883  # HiveMQ Cloud TLS port
 DEFAULT_KEEPALIVE_SECONDS = 60
 DEFAULT_TOPIC_UPDATE = "jetstan/demo/update"
 DEFAULT_LOG_LEVEL = "INFO"
+DEFAULT_CLIENT_ID = "jetstan-agent"
 
 _ENV_HOST = "MQTT_HOST"
 _ENV_PORT = "MQTT_PORT"
@@ -81,7 +82,7 @@ class MQTTConfig:
             port=int(os.environ.get(_ENV_PORT, DEFAULT_PORT)),
             username=username,
             password=password,
-            client_id=os.environ.get(_ENV_CLIENT_ID, "jetstan-agent"),
+            client_id=os.environ.get(_ENV_CLIENT_ID, DEFAULT_CLIENT_ID),
             keepalive_seconds=DEFAULT_KEEPALIVE_SECONDS,
             topic_update=os.environ.get(_ENV_TOPIC_UPDATE, DEFAULT_TOPIC_UPDATE),
         )
