@@ -8,7 +8,10 @@ both things at once.
 
 from __future__ import annotations
 
-from jetstan_agent.cli import main
+import builtins
+
+from jetstan_agent.cli import _run, main
+from jetstan_agent.config import ConfigError
 
 
 def test_bare_invocation_defaults_to_run(mocker) -> None:
@@ -65,3 +68,49 @@ def test_logs_respects_lines_and_no_follow_flags(mocker) -> None:
 
     assert main(["logs", "-n", "25", "--no-follow"]) == 0
     logs.assert_called_once_with(lines=25, follow=False)
+
+
+def test_run_returns_error_and_never_starts_agent_on_bad_config(mocker) -> None:
+    mocker.patch("jetstan_agent.cli.MQTTConfig.from_env", side_effect=ConfigError("bad config"))
+    sync = mocker.patch("jetstan_agent.cli._sync_arduino_firmware")
+    agent_cls = mocker.patch("jetstan_agent.cli.JetstanAgent")
+
+    assert _run() == 1
+    sync.assert_not_called()
+    agent_cls.assert_not_called()
+
+
+def test_run_syncs_arduino_firmware_before_starting_the_agent(mocker) -> None:
+    mocker.patch("jetstan_agent.cli.MQTTConfig.from_env", return_value="fake-config")
+    sync = mocker.patch("jetstan_agent.cli._sync_arduino_firmware")
+    agent_cls = mocker.patch("jetstan_agent.cli.JetstanAgent")
+
+    assert _run() == 0
+    sync.assert_called_once()
+    agent_cls.assert_called_once_with(config="fake-config")
+    agent_cls.return_value.run.assert_called_once()
+
+
+def test_sync_arduino_firmware_is_a_no_op_when_software_package_missing(mocker) -> None:
+    from jetstan_agent.cli import _sync_arduino_firmware
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "software.arduino_updates":
+            raise ImportError("no module named software.arduino_updates")
+        return real_import(name, *args, **kwargs)
+
+    mocker.patch("builtins.__import__", side_effect=fake_import)
+
+    _sync_arduino_firmware()  # must not raise
+
+
+def test_sync_arduino_firmware_delegates_to_sync_firmware_safe(mocker) -> None:
+    from jetstan_agent.cli import _sync_arduino_firmware
+
+    sync_firmware_safe = mocker.patch("software.arduino_updates.sync_firmware_safe")
+
+    _sync_arduino_firmware()
+
+    sync_firmware_safe.assert_called_once()

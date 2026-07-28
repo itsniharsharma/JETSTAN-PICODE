@@ -70,8 +70,26 @@ def _run() -> int:
         logger.error("Configuration error: %s", exc)
         return 1
 
+    _sync_arduino_firmware()
+
     JetstanAgent(config=config).run()
     return 0
+
+
+def _sync_arduino_firmware() -> None:
+    """Best-effort Arduino firmware check/flash before the MQTT loop starts.
+
+    Optional and self-contained, the same way ``software.handlers``
+    custom MQTT commands are: if ``software.arduino_updates`` isn't
+    present, this is a no-op, and any failure inside it is already
+    caught and logged by ``sync_firmware_safe`` itself - the OTA agent
+    must start regardless of Arduino hardware state.
+    """
+    try:
+        from software.arduino_updates import sync_firmware_safe
+    except ImportError:
+        return
+    sync_firmware_safe()
 
 
 if __name__ == "__main__":

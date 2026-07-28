@@ -38,12 +38,21 @@ def test_render_includes_hardening_directives() -> None:
         "ProtectSystem=strict",
         "ProtectHome=yes",
         "PrivateTmp=yes",
-        "PrivateDevices=yes",
         "MemoryDenyWriteExecute=yes",
         "CapabilityBoundingSet=",
         "AmbientCapabilities=",
     ):
         assert directive in unit
+
+
+def test_render_grants_serial_device_access_for_arduino_flashing() -> None:
+    """PrivateDevices=yes would hide /dev/ttyUSB*/ttyACM* from the service
+    entirely; it's deliberately not set, with dialout group membership as
+    the actual access control instead (see the template's own comment)."""
+    unit = render_unit_file(_CONFIG)
+
+    assert "SupplementaryGroups=dialout" in unit
+    assert "PrivateDevices=yes" not in unit.splitlines()
 
 
 def test_render_carves_out_venv_from_protect_system() -> None:

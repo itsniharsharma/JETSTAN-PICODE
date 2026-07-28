@@ -92,6 +92,21 @@ sudo jetstan-agent-uninstall --purge-config --purge-state   # full removal
   access, etc.) — the only writable path is its own venv, which is what
   lets self-upgrade work without weakening anything else.
 
+## Arduino firmware updates (optional)
+
+The installer always adds the `jetstan` service account to the `dialout`
+group and the systemd unit always leaves real `/dev` visible
+(`PrivateDevices` is not set) — both needed for USB-serial access, and
+both dormant/unused unless you set `ARDUINO_ENABLED=true` in
+`agent.env`. See [README.md](README.md#arduino-firmware-updates) for the
+full variable list.
+
+To actually flash boards, install `avrdude` on the Pi first:
+
+```bash
+sudo apt install avrdude
+```
+
 ## Known limitation
 
 The installer uses `useradd`/`groupadd`/`userdel` (standard on Debian-based

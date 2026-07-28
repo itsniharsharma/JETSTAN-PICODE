@@ -98,6 +98,70 @@ environment variable is already set, it takes precedence over `.env` —
 so this has no effect on production deployments where `.env` won't
 even exist.
 
+## Arduino firmware updates
+
+`software/arduino_updates/` extends the OTA pipeline to also flash an
+Arduino connected to the Pi over USB, as one more step of every agent
+startup (which includes right after every self-update, since that ends
+in a restart):
+
+```
+Agent update finishes -> Check firmware -> Flash Arduino (if changed) -> Verify -> Continue startup
+```
+
+It's opt-in and off by default. Add to `/etc/jetstan/agent.env` (or the
+local `.env` for development):
+
+| Variable                        | Required | Default                      |
+|----------------------------------|----------|-------------------------------|
+| `ARDUINO_ENABLED`                | No       | `false`                       |
+| `ARDUINO_BOARD`                  | No       | `uno`  (also: `nano`, `mega2560`) |
+| `ARDUINO_PORT`                   | No       | `auto` (or an explicit `/dev/tty...`) |
+| `ARDUINO_BAUD`                   | No       | `115200`                      |
+| `ARDUINO_FIRMWARE_PATH`          | No       | `/etc/jetstan/firmware.hex`   |
+| `ARDUINO_STATE_DIR`              | No       | `/var/lib/jetstan`             |
+| `ARDUINO_FLASH_RETRIES`          | No       | `3`                            |
+| `ARDUINO_FLASH_TIMEOUT_SECONDS`  | No       | `60`                           |
+
+Requires `avrdude` on the Pi (`sudo apt install avrdude`) and the service
+account in the `dialout` group — the installer handles the group
+membership automatically; see [INSTALL.md](INSTALL.md).
+
+How it decides whether to flash: the firmware at `ARDUINO_FIRMWARE_PATH`
+is fingerprinted (SHA-256 of its bytes), and that fingerprint is compared
+against the last one successfully flashed (persisted under
+`ARDUINO_STATE_DIR`) — so redeploying the same `firmware.hex` is always a
+no-op, and any real change is always picked up, with no manually-tracked
+version number to forget to bump.
+
+Module layout, matching the rest of this repo's one-file-one-concern style:
+
+- **`exceptions.py`** — one `ArduinoUpdateError` subclass per failure
+  mode (board missing, permission denied, timeout, verification
+  mismatch, ...), so callers/logs are specific about what went wrong.
+- **`config.py`** — `ArduinoConfig.from_env()`, plus the board-name ->
+  avrdude-parameters registry (`BoardProfile`).
+- **`discovery.py`** — finds `/dev/ttyUSB*`/`/dev/ttyACM*` device nodes
+  and resolves which one to use; refuses to guess if there's more than
+  one and none is configured explicitly.
+- **`firmware.py`** — content-fingerprints a `.hex` file and persists
+  the last-flashed fingerprint (atomic write, same pattern as
+  `installer.py`).
+- **`flasher.py`** — an abstract `BoardFlasher` interface plus
+  `AVRDudeFlasher`. Adding STM32/ESP32/RP2040 support later means
+  adding another `BoardFlasher` subclass and a `FLASHERS` entry —
+  nothing in the OTA pipeline changes.
+- **`verifier.py`** — runs the board-specific verify step and turns a
+  mismatch into a `VerificationError`.
+- **`__init__.py`** — `check_and_flash()` (raises on failure) and
+  `sync_firmware_safe()` (never raises — what `jetstan_agent/cli.py`
+  actually calls before starting the MQTT loop).
+- **`sample_firmware/motor_test/`** — a minimal sketch (drives a motor
+  driver's RPWM/LPWM pins at ~65% duty cycle from boot, nothing else)
+  for validating the flashing pipeline end-to-end without needing real
+  application firmware yet. See its `sample_firmware/README.md` for how
+  to compile it.
+
 ## Install locally (editable)
 
 ```bash

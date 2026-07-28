@@ -76,12 +76,30 @@ def test_fresh_install_creates_account_venv_config_and_unit(rig) -> None:
     assert "ExecStart=" in installer.UNIT_PATH.read_text()
 
 
+def test_dialout_group_membership_granted_when_group_exists(rig) -> None:
+    rig.group_exists.return_value = True
+
+    installer.main()
+
+    assert any(
+        cmd == ["usermod", "-aG", "dialout", "jetstan"] for cmd in rig.run_calls
+    )
+
+
+def test_dialout_group_membership_skipped_when_group_absent(rig) -> None:
+    rig.group_exists.return_value = False
+
+    installer.main()
+
+    assert not any(cmd[:1] == ["usermod"] for cmd in rig.run_calls)
+
+
 def test_fresh_install_skips_verification_with_blank_credentials(rig, caplog) -> None:
     result = installer.main()
 
     assert result == 0
     assert not any(cmd[:2] == ["systemctl", "is-active"] for cmd in rig.run_calls)
-    assert "Skipping startup verification" in caplog.text
+    assert "Service did not start" in caplog.text
 
 
 def test_rerun_is_idempotent_and_does_not_touch_existing_config(rig) -> None:

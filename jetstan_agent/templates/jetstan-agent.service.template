@@ -10,6 +10,7 @@ Type=notify
 NotifyAccess=main
 User={user}
 Group={group}
+SupplementaryGroups=dialout
 EnvironmentFile={environment_file}
 Environment=PIP_CACHE_DIR=/var/cache/jetstan/pip
 ExecStart={exec_start}
@@ -23,7 +24,12 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-PrivateDevices=yes
+# PrivateDevices intentionally left at its default (visible real /dev):
+# Arduino firmware flashing needs to see /dev/ttyUSB*/ttyACM*, and
+# PrivateDevices=yes hides real device nodes entirely, not just restrict
+# them. SupplementaryGroups=dialout above + normal device-file permissions
+# are the access control instead. Dormant (no capability actually used)
+# whenever ARDUINO_ENABLED=false.
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes

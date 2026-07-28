@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jetstan-agent"
-version = "0.1.11"
+version = "0.1.16"
 description = "Production-grade OTA agent for Linux-based vehicles — MQTT communication backbone."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -49,6 +49,10 @@ include = ["jetstan_agent*", "software*"]
 [tool.setuptools.package-data]
 "jetstan_agent.templates" = ["*.template", "*.example"]
 "software.frontend" = ["*.html"]
+"software.arduino_updates" = [
+    "sample_firmware/README.md",
+    "sample_firmware/motor_test/*.ino",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

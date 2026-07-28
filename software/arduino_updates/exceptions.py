@@ -1,0 +1,45 @@
+"""Structured exceptions for Arduino firmware update operations.
+
+Every failure mode the OTA integration needs to distinguish (missing
+board, bad permissions, timeout, verification mismatch, ...) gets its
+own subclass of :class:`ArduinoUpdateError`, so callers can catch or
+log precisely what happened instead of parsing error strings.
+"""
+
+from __future__ import annotations
+
+
+class ArduinoUpdateError(RuntimeError):
+    """Base class for all Arduino firmware update errors."""
+
+
+class BoardNotFoundError(ArduinoUpdateError):
+    """No connected Arduino board could be found (disconnected or no serial port)."""
+
+
+class AmbiguousBoardError(ArduinoUpdateError):
+    """Multiple candidate serial ports exist and none is configured explicitly."""
+
+
+class ArduinoPermissionError(ArduinoUpdateError):
+    """The serial port exists but the process lacks permission to open it."""
+
+
+class FirmwareNotFoundError(ArduinoUpdateError):
+    """The configured firmware file does not exist or can't be read."""
+
+
+class UnsupportedBoardError(ArduinoUpdateError):
+    """ARDUINO_BOARD (or its family) has no registered profile/flasher."""
+
+
+class FlashTimeoutError(ArduinoUpdateError):
+    """The flashing tool did not complete within the configured timeout."""
+
+
+class FlashError(ArduinoUpdateError):
+    """The flashing tool exited with a non-zero status while writing firmware."""
+
+
+class VerificationError(ArduinoUpdateError):
+    """Post-flash verification found a mismatch between board and firmware."""

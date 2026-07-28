@@ -1,0 +1,110 @@
+"""Tests for software.arduino_updates.config."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from software.arduino_updates.config import ArduinoConfig, _BOARD_PROFILES
+from software.arduino_updates.exceptions import UnsupportedBoardError
+
+
+def _clear_arduino_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (
+        "ARDUINO_ENABLED",
+        "ARDUINO_BOARD",
+        "ARDUINO_PORT",
+        "ARDUINO_BAUD",
+        "ARDUINO_FIRMWARE_PATH",
+        "ARDUINO_STATE_DIR",
+        "ARDUINO_FLASH_RETRIES",
+        "ARDUINO_FLASH_TIMEOUT_SECONDS",
+        "ARDUINO_VERIFY_TIMEOUT_SECONDS",
+        "ARDUINO_AVRDUDE_PATH",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_from_env_defaults_to_disabled_with_sane_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_arduino_env(monkeypatch)
+
+    config = ArduinoConfig.from_env()
+
+    assert config.enabled is False
+    assert config.board == "uno"
+    assert config.port == "auto"
+    assert config.baud == 115200
+    assert config.firmware_path == Path("/etc/jetstan/firmware.hex")
+    assert config.state_dir == Path("/var/lib/jetstan")
+    assert config.flash_retries == 3
+
+
+def test_from_env_reads_explicit_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_arduino_env(monkeypatch)
+    monkeypatch.setenv("ARDUINO_ENABLED", "true")
+    monkeypatch.setenv("ARDUINO_BOARD", "MEGA2560")
+    monkeypatch.setenv("ARDUINO_PORT", "/dev/ttyACM0")
+    monkeypatch.setenv("ARDUINO_BAUD", "57600")
+
+    config = ArduinoConfig.from_env()
+
+    assert config.enabled is True
+    assert config.board == "mega2560"
+    assert config.port == "/dev/ttyACM0"
+    assert config.baud == 57600
+
+
+@pytest.mark.parametrize("value", ["true", "TRUE", "1", "yes", "on"])
+def test_parse_bool_accepts_common_truthy_spellings(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    _clear_arduino_env(monkeypatch)
+    monkeypatch.setenv("ARDUINO_ENABLED", value)
+
+    assert ArduinoConfig.from_env().enabled is True
+
+
+@pytest.mark.parametrize("value", ["false", "0", "no", "off", ""])
+def test_parse_bool_treats_anything_else_as_false(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    _clear_arduino_env(monkeypatch)
+    monkeypatch.setenv("ARDUINO_ENABLED", value)
+
+    assert ArduinoConfig.from_env().enabled is False
+
+
+def test_board_profile_resolves_known_board(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_arduino_env(monkeypatch)
+    monkeypatch.setenv("ARDUINO_BOARD", "uno")
+
+    profile = ArduinoConfig.from_env().board_profile
+
+    assert profile.mcu == "atmega328p"
+    assert profile.family == "avr"
+
+
+def test_board_profile_raises_for_unknown_board(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_arduino_env(monkeypatch)
+    monkeypatch.setenv("ARDUINO_BOARD", "esp32")
+
+    with pytest.raises(UnsupportedBoardError):
+        ArduinoConfig.from_env().board_profile
+
+
+def test_every_registered_board_profile_is_resolvable() -> None:
+    for name in _BOARD_PROFILES:
+        config = ArduinoConfig(
+            enabled=True,
+            board=name,
+            port="auto",
+            baud=115200,
+            firmware_path=Path("/etc/jetstan/firmware.hex"),
+            state_dir=Path("/var/lib/jetstan"),
+            flash_retries=3,
+            flash_timeout_seconds=60,
+            verify_timeout_seconds=30,
+            avrdude_path="avrdude",
+        )
+        assert config.board_profile.mcu

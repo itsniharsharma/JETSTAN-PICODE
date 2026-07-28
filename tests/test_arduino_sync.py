@@ -1,0 +1,143 @@
+"""Tests for software.arduino_updates.check_and_flash / sync_firmware_safe."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+import pytest
+
+from software.arduino_updates import ArduinoSyncResult, check_and_flash, sync_firmware_safe
+from software.arduino_updates.config import ArduinoConfig
+from software.arduino_updates.exceptions import BoardNotFoundError, FlashError
+
+
+def _config(tmp_path, **overrides) -> ArduinoConfig:
+    values = dict(
+        enabled=True,
+        board="uno",
+        port="auto",
+        baud=115200,
+        firmware_path=tmp_path / "firmware.hex",
+        state_dir=tmp_path / "state",
+        flash_retries=3,
+        flash_timeout_seconds=60,
+        verify_timeout_seconds=30,
+        avrdude_path="avrdude",
+    )
+    values.update(overrides)
+    return ArduinoConfig(**values)
+
+
+def test_disabled_config_is_a_no_op(tmp_path) -> None:
+    config = _config(tmp_path, enabled=False)
+
+    result = check_and_flash(config)
+
+    assert result == ArduinoSyncResult(attempted=False, flashed=False, detail="disabled")
+
+
+def test_missing_firmware_file_is_a_no_op(tmp_path, caplog) -> None:
+    config = _config(tmp_path)  # firmware_path deliberately never written
+
+    with caplog.at_level(logging.INFO):
+        result = check_and_flash(config)
+
+    assert result.attempted is False
+    assert result.flashed is False
+    assert "No Arduino firmware found" in caplog.text
+
+
+def test_unchanged_firmware_skips_flash(tmp_path, mocker) -> None:
+    config = _config(tmp_path)
+    config.firmware_path.write_bytes(b"content")
+
+    from software.arduino_updates.firmware import Firmware, FirmwareStateStore
+
+    fingerprint = Firmware.load(config.firmware_path).fingerprint
+    FirmwareStateStore(config.state_dir).write(fingerprint)
+
+    resolve_port = mocker.patch("software.arduino_updates.resolve_port")
+
+    result = check_and_flash(config)
+
+    assert result.attempted is False
+    resolve_port.assert_not_called()
+
+
+def test_changed_firmware_flashes_verifies_and_persists_state(tmp_path, mocker) -> None:
+    config = _config(tmp_path)
+    config.firmware_path.write_bytes(b"content")
+
+    mocker.patch("software.arduino_updates.resolve_port", return_value="/dev/ttyACM0")
+    flasher = mocker.Mock()
+    flasher.verify.return_value = True
+    mocker.patch("software.arduino_updates.get_flasher", return_value=flasher)
+
+    result = check_and_flash(config)
+
+    assert result.attempted is True
+    assert result.flashed is True
+    flasher.flash.assert_called_once()
+    flasher.verify.assert_called_once()
+
+    from software.arduino_updates.firmware import Firmware, FirmwareStateStore
+
+    expected_fingerprint = Firmware.load(config.firmware_path).fingerprint
+    assert FirmwareStateStore(config.state_dir).read() == expected_fingerprint
+
+
+def test_check_and_flash_propagates_errors(tmp_path, mocker) -> None:
+    config = _config(tmp_path)
+    config.firmware_path.write_bytes(b"content")
+    mocker.patch(
+        "software.arduino_updates.resolve_port", side_effect=BoardNotFoundError("no board")
+    )
+
+    with pytest.raises(BoardNotFoundError):
+        check_and_flash(config)
+
+
+def test_sync_firmware_safe_never_raises_and_logs_failure(tmp_path, mocker, caplog) -> None:
+    config = _config(tmp_path)
+    config.firmware_path.write_bytes(b"content")
+    mocker.patch(
+        "software.arduino_updates.resolve_port", side_effect=BoardNotFoundError("no board")
+    )
+
+    with caplog.at_level(logging.ERROR):
+        result = sync_firmware_safe(config)
+
+    assert result.flashed is False
+    assert "Arduino firmware update failed" in caplog.text
+
+
+def test_sync_firmware_safe_returns_success_result_on_success(tmp_path, mocker) -> None:
+    config = _config(tmp_path)
+    config.firmware_path.write_bytes(b"content")
+    mocker.patch("software.arduino_updates.resolve_port", return_value="/dev/ttyACM0")
+    flasher = mocker.Mock()
+    flasher.verify.return_value = True
+    mocker.patch("software.arduino_updates.get_flasher", return_value=flasher)
+
+    result = sync_firmware_safe(config)
+
+    assert result.flashed is True
+
+
+def test_sync_firmware_safe_also_swallows_unexpected_non_arduino_errors(
+    tmp_path, mocker, caplog
+) -> None:
+    """A bug here must never take the whole agent down - see the docstring
+    in sync_firmware_safe for why this catches more than ArduinoUpdateError."""
+    config = _config(tmp_path)
+    config.firmware_path.write_bytes(b"content")
+    mocker.patch(
+        "software.arduino_updates.resolve_port", side_effect=RuntimeError("unexpected bug")
+    )
+
+    with caplog.at_level(logging.ERROR):
+        result = sync_firmware_safe(config)
+
+    assert result.flashed is False
+    assert "unexpectedly" in caplog.text

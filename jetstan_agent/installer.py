@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 SERVICE_NAME = "jetstan-agent"
 SERVICE_USER = "jetstan"
 SERVICE_GROUP = "jetstan"
+DIALOUT_GROUP = "dialout"
 OPT_DIR = Path("/opt/jetstan")
 VENV_DIR = OPT_DIR / "venv"
 ETC_DIR = Path("/etc/jetstan")
@@ -77,6 +78,7 @@ def main() -> int:
         _check_prerequisites()
         _print_diagnostics()
         _ensure_service_account(rollback)
+        _ensure_dialout_group_membership()
         _ensure_venv(rollback)
         _install_package_into_venv()
         _ensure_config_dir(rollback)
@@ -84,16 +86,17 @@ def main() -> int:
         _write_unit_file(rollback)
         _daemon_reload()
         _enable_service()
-        _start_service()
+        _start_service(strict=env_file_existed)
 
         if env_file_existed:
             _verify_running()
         else:
             logger.warning(
-                "Skipping startup verification: %s was just created with blank "
-                "credentials, so the service is expected to exit until you fill "
-                "it in and restart.",
+                "Service did not start: %s was just created with blank "
+                "credentials, so this is expected. Fill it in, then run: "
+                "sudo systemctl restart %s",
                 ENV_FILE,
+                SERVICE_NAME,
             )
     except InstallError as exc:
         logger.error("Install failed: %s", exc)
@@ -167,6 +170,21 @@ def _ensure_service_account(rollback: _RollbackStack) -> None:
             _run(["groupdel", SERVICE_GROUP], "remove group", check=False)
 
     rollback.push(f"remove system account '{SERVICE_USER}'", _undo)
+
+
+def _ensure_dialout_group_membership() -> None:
+    """Grant the service account access to USB-serial devices (Arduino, etc.).
+
+    Best-effort and run unconditionally (not gated on ARDUINO_ENABLED,
+    which lives in agent.env and can be toggled without a reinstall):
+    on a system with no 'dialout' group this silently does nothing
+    rather than failing the whole install over an optional feature.
+    Idempotent, so re-running the installer on an existing account
+    (which skips _ensure_service_account entirely) still self-heals.
+    """
+    if not _group_exists(DIALOUT_GROUP):
+        return
+    _run(["usermod", "-aG", DIALOUT_GROUP, SERVICE_USER], "add service account to dialout group")
 
 
 def _venv_python() -> Path:
@@ -247,8 +265,8 @@ def _enable_service() -> None:
     _run(["systemctl", "enable", SERVICE_NAME], "enable service")
 
 
-def _start_service() -> None:
-    _run(["systemctl", "restart", SERVICE_NAME], "start service")
+def _start_service(strict: bool = True) -> None:
+    _run(["systemctl", "restart", SERVICE_NAME], "start service", check=strict)
 
 
 def _verify_running() -> None:
