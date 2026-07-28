@@ -3,7 +3,7 @@
  *
  * Minimal validation firmware for the jetstan-deploy -> Raspberry Pi ->
  * Arduino OTA flashing pipeline. It does nothing except drive a motor
- * driver's RPWM/LPWM inputs at a fixed ~65% duty cycle from boot -
+ * driver's RPWM/LPWM inputs at a fixed ~15% duty cycle from boot -
  * no serial commands, no telemetry. If the motor is turning slowly and
  * steadily after a flash, the pipeline worked end-to-end.
  */
@@ -11,14 +11,14 @@
 const int RPWM_PIN = 5;
 const int LPWM_PIN = 6;
 
-// 65% of the 8-bit analogWrite() range (0-255), rounded to the nearest int.
-const int DUTY_CYCLE_65_PERCENT = 166;
+// 15% of the 8-bit analogWrite() range (0-255), rounded to the nearest int.
+const int DUTY_CYCLE_15_PERCENT = 38;
 
 void setup() {
   pinMode(RPWM_PIN, OUTPUT);
   pinMode(LPWM_PIN, OUTPUT);
 
-  analogWrite(RPWM_PIN, DUTY_CYCLE_65_PERCENT);
+  analogWrite(RPWM_PIN, DUTY_CYCLE_15_PERCENT);
   analogWrite(LPWM_PIN, 0);
 }
 

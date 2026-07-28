@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jetstan-agent"
-version = "0.1.19"
+version = "0.1.22"
 description = "Production-grade OTA agent for Linux-based vehicles — MQTT communication backbone."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -33,6 +33,10 @@ dependencies = [
 dev = [
     "pytest>=8.0.0",
     "pytest-mock>=3.14.0",
+]
+deploy = [
+    "build>=1.0.0",
+    "twine>=5.0.0",
 ]
 
 [project.scripts]

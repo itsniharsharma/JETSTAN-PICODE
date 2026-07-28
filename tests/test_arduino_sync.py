@@ -27,6 +27,7 @@ def _config(tmp_path, **overrides) -> ArduinoConfig:
         auto_compile=True,
         firmware_source=tmp_path / "sketch",
         arduino_cli_path="arduino-cli",
+        arduino_cli_config_file=tmp_path / "state" / "arduino-cli" / "arduino-cli.yaml",
         compile_timeout_seconds=60,
     )
     values.update(overrides)

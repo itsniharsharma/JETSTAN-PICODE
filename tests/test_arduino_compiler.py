@@ -9,6 +9,7 @@ import pytest
 
 from software.arduino_updates.compiler import (
     SourceStateStore,
+    _build_subprocess_env,
     _fingerprint_source,
     compile_sketch,
 )
@@ -31,6 +32,7 @@ def _config(tmp_path, **overrides) -> ArduinoConfig:
         auto_compile=True,
         firmware_source=tmp_path / "sketch",
         arduino_cli_path="arduino-cli",
+        arduino_cli_config_file=tmp_path / "state" / "arduino-cli" / "arduino-cli.yaml",
         compile_timeout_seconds=60,
     )
     values.update(overrides)
@@ -91,6 +93,32 @@ def test_compile_invokes_arduino_cli_and_writes_output(tmp_path, mocker) -> None
     command = run.call_args.args[0]
     assert command[0] == "/usr/bin/arduino-cli"
     assert "--fqbn" in command and "arduino:avr:uno" in command
+    # Explicit --config-file, never $HOME-derived - see ArduinoConfig's
+    # docstring for why (the jetstan service account has no home dir).
+    assert "--config-file" in command
+    config_file_index = command.index("--config-file") + 1
+    assert command[config_file_index] == str(config.arduino_cli_config_file)
+
+
+def test_compile_pins_home_env_var_for_arduino_clis_own_build_cache(tmp_path, mocker) -> None:
+    """Regression test: --config-file alone isn't enough - arduino-cli
+    separately resolves a build-cache directory straight from $HOME,
+    independent of --config-file, and fails with
+    'mkdir /home/jetstan: permission denied' if $HOME isn't writable."""
+    config = _config(tmp_path)
+    _write_sketch(config.firmware_source)
+
+    def fake_run(command, **kwargs):
+        output_dir = Path(command[command.index("--output-dir") + 1])
+        (output_dir / "sketch.ino.hex").write_bytes(b"compiled-bytes")
+        return _completed(0)
+
+    run = mocker.patch("software.arduino_updates.compiler.subprocess.run", side_effect=fake_run)
+
+    compile_sketch(config)
+
+    env = run.call_args.kwargs["env"]
+    assert env["HOME"] == str(config.arduino_cli_config_file.parent)
 
 
 def test_compile_skips_when_source_unchanged_and_output_exists(tmp_path, mocker) -> None:
@@ -195,6 +223,25 @@ def test_compile_raises_when_no_hex_produced(tmp_path, mocker) -> None:
 
     with pytest.raises(CompileError, match="was not found"):
         compile_sketch(config)
+
+
+def test_build_subprocess_env_overrides_home_but_keeps_rest_of_environment(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("HOME", "/home/jetstan")
+    config = _config(tmp_path)
+
+    env = _build_subprocess_env(config)
+
+    home = config.arduino_cli_config_file.parent
+    assert env["HOME"] == str(home)
+    # Both $HOME-direct and XDG-base-directory-style internal lookups are
+    # pinned - arduino-cli (a Go binary) uses either depending on the
+    # internal code path, and only one of them showed up in production.
+    assert env["XDG_CACHE_HOME"] == str(home / ".cache")
+    assert env["XDG_CONFIG_HOME"] == str(home / ".config")
+    assert env["PATH"] == "/usr/bin:/bin"  # rest of the environment is untouched
 
 
 def test_source_state_store_round_trips(tmp_path) -> None:

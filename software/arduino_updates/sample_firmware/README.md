@@ -2,7 +2,7 @@
 
 Validation-only sketch for the OTA -> Raspberry Pi -> Arduino flashing
 pipeline (see `software/arduino_updates/`). It drives a motor driver's
-`RPWM`/`LPWM` pins (5 and 6) at a fixed ~65% duty cycle from boot, with no
+`RPWM`/`LPWM` pins (5 and 6) at a fixed ~15% duty cycle from boot, with no
 serial commands and no telemetry — if the motor is turning slowly and
 steadily after a deploy, the pipeline worked end-to-end.
 

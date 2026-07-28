@@ -26,6 +26,7 @@ def _clear_arduino_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "ARDUINO_FIRMWARE_SOURCE",
         "ARDUINO_CLI_PATH",
         "ARDUINO_COMPILE_TIMEOUT_SECONDS",
+        "ARDUINO_CLI_CONFIG_FILE",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -47,6 +48,11 @@ def test_from_env_defaults_to_disabled_with_sane_defaults(monkeypatch: pytest.Mo
     assert config.auto_compile is True
     assert config.arduino_cli_path == "arduino-cli"
     assert config.compile_timeout_seconds == 60
+    # Explicit config file under state_dir - never $HOME-derived, since
+    # the jetstan service account has no home directory.
+    assert config.arduino_cli_config_file == Path(
+        "/var/lib/jetstan/arduino-cli/arduino-cli.yaml"
+    )
     # Packaged sample sketch, resolved without needing SKETCH_DIR gymnastics.
     assert config.firmware_source.name == "motor_test"
     assert config.firmware_source.is_dir()
@@ -59,6 +65,26 @@ def test_firmware_path_default_follows_custom_state_dir(monkeypatch: pytest.Monk
     config = ArduinoConfig.from_env()
 
     assert config.firmware_path == Path("/custom/state/firmware.hex")
+
+
+def test_arduino_cli_config_file_default_follows_custom_state_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_arduino_env(monkeypatch)
+    monkeypatch.setenv("ARDUINO_STATE_DIR", "/custom/state")
+
+    config = ArduinoConfig.from_env()
+
+    assert config.arduino_cli_config_file == Path("/custom/state/arduino-cli/arduino-cli.yaml")
+
+
+def test_arduino_cli_config_file_explicit_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_arduino_env(monkeypatch)
+    monkeypatch.setenv("ARDUINO_CLI_CONFIG_FILE", "/opt/custom/arduino-cli.yaml")
+
+    config = ArduinoConfig.from_env()
+
+    assert config.arduino_cli_config_file == Path("/opt/custom/arduino-cli.yaml")
 
 
 def test_firmware_path_explicit_override_wins_over_state_dir_default(
@@ -148,6 +174,7 @@ def test_every_registered_board_profile_is_resolvable() -> None:
             auto_compile=True,
             firmware_source=Path("/opt/jetstan/sketch"),
             arduino_cli_path="arduino-cli",
+            arduino_cli_config_file=Path("/var/lib/jetstan/arduino-cli/arduino-cli.yaml"),
             compile_timeout_seconds=60,
         )
         assert config.board_profile.mcu

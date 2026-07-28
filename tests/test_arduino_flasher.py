@@ -33,6 +33,7 @@ def _config(**overrides) -> ArduinoConfig:
         auto_compile=True,
         firmware_source=Path("/opt/jetstan/sketch"),
         arduino_cli_path="arduino-cli",
+        arduino_cli_config_file=Path("/var/lib/jetstan/arduino-cli/arduino-cli.yaml"),
         compile_timeout_seconds=60,
     )
     values.update(overrides)

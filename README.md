@@ -154,6 +154,7 @@ Opt-in and off by default. Add to `/etc/jetstan/agent.env` (or the local
 | `ARDUINO_FIRMWARE_SOURCE`              | No       | the packaged `sample_firmware/motor_test` sketch |
 | `ARDUINO_FIRMWARE_PATH`                | No       | `{ARDUINO_STATE_DIR}/firmware.hex` (compiled output) |
 | `ARDUINO_CLI_PATH`                     | No       | `arduino-cli`                                  |
+| `ARDUINO_CLI_CONFIG_FILE`              | No       | `{ARDUINO_STATE_DIR}/arduino-cli/arduino-cli.yaml` |
 | `ARDUINO_COMPILE_TIMEOUT_SECONDS`      | No       | `60`                                           |
 | `ARDUINO_STATE_DIR`                    | No       | `/var/lib/jetstan`                             |
 | `ARDUINO_FLASH_RETRIES`                | No       | `3`                                            |
@@ -190,7 +191,11 @@ this repo's one-file-one-concern style:
 - **`compiler.py`** — compiles `ARDUINO_FIRMWARE_SOURCE` via `arduino-cli`
   (never installs it — raises a clear error if missing, pointing at the
   one-time setup step); skips compiling via a source fingerprint, same
-  atomic-write state pattern as everything else here.
+  atomic-write state pattern as everything else here. Always passes
+  `--config-file` explicitly rather than letting `arduino-cli` fall back
+  to `$HOME/.arduino15` — the `jetstan` service account has no home
+  directory, so that default resolution fails outright. See
+  `ArduinoConfig`'s docstring and [INSTALL.md](INSTALL.md#arduino-firmware-updates-optional).
 - **`firmware.py`** — content-fingerprints the compiled `.hex` and
   persists the last-flashed fingerprint (atomic write, same pattern as
   `installer.py`).
@@ -203,7 +208,7 @@ this repo's one-file-one-concern style:
 - **`__init__.py`** — `check_and_flash()` (raises on failure) and
   `sync_firmware_safe()` (never raises).
 - **`sample_firmware/motor_test/`** — a minimal sketch (drives a motor
-  driver's RPWM/LPWM pins at ~65% duty cycle from boot, nothing else)
+  driver's RPWM/LPWM pins at ~15% duty cycle from boot, nothing else)
   for validating the compile -> flash -> verify pipeline end-to-end
   without needing real application firmware yet.
 

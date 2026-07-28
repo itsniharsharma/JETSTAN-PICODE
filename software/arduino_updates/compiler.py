@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import shutil
 import subprocess
 import tempfile
@@ -89,6 +90,12 @@ def compile_sketch(config: ArduinoConfig) -> CompileResult:
     with tempfile.TemporaryDirectory(prefix="jetstan-arduino-build-") as tmp_dir:
         command = [
             arduino_cli,
+            # Explicit, not $HOME-derived: the jetstan service account has
+            # no home directory (see ArduinoConfig's docstring), so letting
+            # arduino-cli fall back to its default $HOME/.arduino15 lookup
+            # fails outright instead of just using the wrong location.
+            "--config-file",
+            str(config.arduino_cli_config_file),
             "compile",
             "--fqbn",
             fqbn,
@@ -103,6 +110,7 @@ def compile_sketch(config: ArduinoConfig) -> CompileResult:
                 text=True,
                 timeout=config.compile_timeout_seconds,
                 check=False,
+                env=_build_subprocess_env(config),
             )
         except subprocess.TimeoutExpired as exc:
             raise CompileError(
@@ -128,6 +136,32 @@ def compile_sketch(config: ArduinoConfig) -> CompileResult:
     state_store.write(source_fingerprint)
     logger.info("Compile completed")
     return CompileResult(hex_path=config.firmware_path, skipped=False)
+
+
+def _build_subprocess_env(config: ArduinoConfig) -> dict[str, str]:
+    """Environment for the arduino-cli subprocess, with home-relative
+    lookups pinned to a directory ``jetstan`` can actually write to.
+
+    ``--config-file`` alone is not enough: beyond the settings it
+    controls (``directories.data``/``user``/``downloads``), arduino-cli
+    (a Go binary) separately resolves things like its build-cache
+    directory the way Go's standard library typically does - via
+    ``$HOME`` directly in some code paths, or via the XDG base-directory
+    variables (``$XDG_CACHE_HOME``/``$XDG_CONFIG_HOME``) in others -
+    independent of ``--config-file`` entirely. The ``jetstan`` service
+    account has no home directory, so any of these can fail outright
+    (confirmed in production: ``mkdir /home/jetstan: permission
+    denied``). Rather than chase each individual internal path as it
+    surfaces, every one of these lookups is pinned to the same writable
+    directory here - the same one INSTALL.md's one-time provisioning
+    step already creates and ``chown``s to ``jetstan``.
+    """
+    home = config.arduino_cli_config_file.parent
+    env = os.environ.copy()
+    env["HOME"] = str(home)
+    env["XDG_CACHE_HOME"] = str(home / ".cache")
+    env["XDG_CONFIG_HOME"] = str(home / ".config")
+    return env
 
 
 def _require_arduino_cli(configured_path: str) -> str:

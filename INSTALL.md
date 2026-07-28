@@ -105,18 +105,39 @@ normally never call it directly.)
 ## How the OTA update loop works
 
 There is no separate download/artifact server — the existing PyPI
-distribution channel *is* the update mechanism:
+distribution channel *is* the update mechanism. The agent is purely
+event-driven: it never polls PyPI on its own, it only acts when it
+receives a specific MQTT message.
 
-1. Your CI publishes a new version of `jetstan-agent` to PyPI.
-2. Your CI (or whatever publishes to HiveMQ) sends an MQTT message to
-   `jetstan/demo/update`:
-   ```json
-   {"type": "ota.available", "version": "1.4.0"}
-   ```
-3. The running agent receives it, runs
+**On your dev machine**, `scripts/jetstan_deploy.py` does the whole
+publish side in one command:
+
+```bash
+pip install -e ".[deploy]"    # once, installs build + twine
+python scripts/jetstan_deploy.py
+```
+
+It: reads the version from `pyproject.toml` → refuses to proceed if that
+version is already published → runs the test suite → rebuilds `dist/`
+from a clean slate → uploads to PyPI via `twine` (your credentials, your
+prompt, same as running twine by hand) → waits (default 90s, see
+`--wait-seconds`) for PyPI's index to actually propagate → publishes
+`{"type": "ota.available", "version": "..."}` to your configured MQTT
+topic, using the same `MQTTConfig.from_env()` the agent itself uses (so
+it reads from your local `.env` — see the root `README.md`).
+
+Run `python scripts/jetstan_deploy.py --dry-run` to build and test
+without publishing anything, or `--yes` to skip the confirmation prompt.
+This performs a real, public PyPI upload and pushes an update to every
+Pi listening on the topic — run it yourself, deliberately, not as part
+of an unattended script.
+
+**On each Pi**, once that message arrives:
+
+1. The running agent receives it, runs
    `pip install --upgrade jetstan-agent==1.4.0` inside its own venv, and
    then deliberately exits.
-4. systemd's `Restart=always` immediately relaunches the service — now
+2. systemd's `Restart=always` immediately relaunches the service — now
    running the newly installed version.
 
 If the pip upgrade fails (bad version, network blip), the agent logs the
@@ -164,8 +185,37 @@ ever does on its own — see README.md for why):
 ```bash
 sudo apt install avrdude
 curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | sudo BINDIR=/usr/local/bin sh
-sudo arduino-cli core install arduino:avr
 ```
+
+**Important — install the AVR core into a location the service can actually
+read.** The `jetstan` service account has no home directory
+(`useradd --no-create-home`), and `arduino-cli` (a Go binary) resolves
+several of its own paths — its config file, *and separately* things like
+its build cache — straight from `$HOME` or the XDG base-directory
+variables, independent of each other. None of that has anywhere valid to
+resolve to for a homeless account, and fails with `permission denied`.
+Give it an explicit, shared location instead — `jetstan-agent-install`
+must have already been run at least once so `/var/lib/jetstan` exists:
+
+```bash
+sudo mkdir -p /var/lib/jetstan/arduino-cli
+sudo tee /var/lib/jetstan/arduino-cli/arduino-cli.yaml > /dev/null <<'EOF'
+directories:
+  data: /var/lib/jetstan/arduino-cli/data
+  downloads: /var/lib/jetstan/arduino-cli/staging
+  user: /var/lib/jetstan/arduino-cli/user
+EOF
+sudo arduino-cli --config-file /var/lib/jetstan/arduino-cli/arduino-cli.yaml core install arduino:avr
+sudo chown -R jetstan:jetstan /var/lib/jetstan/arduino-cli
+```
+
+The agent is already configured to pass this same `--config-file` on every
+compile, *and* to run `arduino-cli` with `$HOME`/`$XDG_CACHE_HOME`/
+`$XDG_CONFIG_HOME` all pointed at this same directory (see
+`compiler.py`'s `_build_subprocess_env` and `ArduinoConfig.arduino_cli_config_file`
+/ `ARDUINO_CLI_CONFIG_FILE` if you ever need to point it elsewhere) — so
+as long as the core was installed into this exact location and `chown`ed
+to `jetstan` as shown above, no further configuration is needed.
 
 After this, every future push that changes the Arduino sketch compiles
 and flashes automatically — no further manual steps on the Pi.

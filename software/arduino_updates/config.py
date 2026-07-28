@@ -36,6 +36,7 @@ _ENV_AUTO_COMPILE = "ARDUINO_AUTO_COMPILE"
 _ENV_FIRMWARE_SOURCE = "ARDUINO_FIRMWARE_SOURCE"
 _ENV_ARDUINO_CLI_PATH = "ARDUINO_CLI_PATH"
 _ENV_COMPILE_TIMEOUT_SECONDS = "ARDUINO_COMPILE_TIMEOUT_SECONDS"
+_ENV_ARDUINO_CLI_CONFIG_FILE = "ARDUINO_CLI_CONFIG_FILE"
 
 DEFAULT_ENABLED = False
 DEFAULT_BOARD = "uno"
@@ -50,6 +51,7 @@ DEFAULT_AUTO_COMPILE = True
 DEFAULT_ARDUINO_CLI_PATH = "arduino-cli"
 DEFAULT_COMPILE_TIMEOUT_SECONDS = 60
 _FIRMWARE_HEX_FILENAME = "firmware.hex"
+_ARDUINO_CLI_CONFIG_RELATIVE_PATH = "arduino-cli/arduino-cli.yaml"
 _PACKAGED_SKETCH = ("software.arduino_updates", "sample_firmware/motor_test")
 
 
@@ -97,7 +99,16 @@ _BOARD_PROFILES: dict[str, BoardProfile] = {
 
 @dataclass(frozen=True)
 class ArduinoConfig:
-    """Runtime configuration for Arduino firmware updates."""
+    """Runtime configuration for Arduino firmware updates.
+
+    ``arduino_cli_config_file`` matters more than it looks: the service
+    runs as the unprivileged, home-less ``jetstan`` account
+    (``useradd --no-create-home``), so arduino-cli's normal
+    ``$HOME/.arduino15/arduino-cli.yaml`` auto-resolution has nowhere
+    valid to look. Pointing it explicitly at a file under ``state_dir``
+    (which the systemd unit's ``StateDirectory=`` already makes real and
+    writable) sidesteps that entirely instead of fighting $HOME.
+    """
 
     enabled: bool
     board: str
@@ -112,6 +123,7 @@ class ArduinoConfig:
     auto_compile: bool
     firmware_source: Path
     arduino_cli_path: str
+    arduino_cli_config_file: Path
     compile_timeout_seconds: int
 
     @property
@@ -129,6 +141,7 @@ class ArduinoConfig:
         """Build configuration from environment variables, applying defaults."""
         state_dir = Path(os.environ.get(_ENV_STATE_DIR, DEFAULT_STATE_DIR))
         default_firmware_path = state_dir / _FIRMWARE_HEX_FILENAME
+        default_arduino_cli_config_file = state_dir / _ARDUINO_CLI_CONFIG_RELATIVE_PATH
 
         return cls(
             enabled=_parse_bool(os.environ.get(_ENV_ENABLED), DEFAULT_ENABLED),
@@ -150,6 +163,9 @@ class ArduinoConfig:
                 os.environ.get(_ENV_FIRMWARE_SOURCE, str(_default_firmware_source()))
             ),
             arduino_cli_path=os.environ.get(_ENV_ARDUINO_CLI_PATH, DEFAULT_ARDUINO_CLI_PATH),
+            arduino_cli_config_file=Path(
+                os.environ.get(_ENV_ARDUINO_CLI_CONFIG_FILE, str(default_arduino_cli_config_file))
+            ),
             compile_timeout_seconds=int(
                 os.environ.get(_ENV_COMPILE_TIMEOUT_SECONDS, DEFAULT_COMPILE_TIMEOUT_SECONDS)
             ),
