@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from importlib.resources import files
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -31,17 +32,44 @@ _ENV_FLASH_RETRIES = "ARDUINO_FLASH_RETRIES"
 _ENV_FLASH_TIMEOUT_SECONDS = "ARDUINO_FLASH_TIMEOUT_SECONDS"
 _ENV_VERIFY_TIMEOUT_SECONDS = "ARDUINO_VERIFY_TIMEOUT_SECONDS"
 _ENV_AVRDUDE_PATH = "ARDUINO_AVRDUDE_PATH"
+_ENV_AUTO_COMPILE = "ARDUINO_AUTO_COMPILE"
+_ENV_FIRMWARE_SOURCE = "ARDUINO_FIRMWARE_SOURCE"
+_ENV_ARDUINO_CLI_PATH = "ARDUINO_CLI_PATH"
+_ENV_COMPILE_TIMEOUT_SECONDS = "ARDUINO_COMPILE_TIMEOUT_SECONDS"
 
 DEFAULT_ENABLED = False
 DEFAULT_BOARD = "uno"
 DEFAULT_PORT = "auto"
 DEFAULT_BAUD = 115200
-DEFAULT_FIRMWARE_PATH = "/etc/jetstan/firmware.hex"
 DEFAULT_STATE_DIR = "/var/lib/jetstan"
 DEFAULT_FLASH_RETRIES = 3
 DEFAULT_FLASH_TIMEOUT_SECONDS = 60
 DEFAULT_VERIFY_TIMEOUT_SECONDS = 30
 DEFAULT_AVRDUDE_PATH = "avrdude"
+DEFAULT_AUTO_COMPILE = True
+DEFAULT_ARDUINO_CLI_PATH = "arduino-cli"
+DEFAULT_COMPILE_TIMEOUT_SECONDS = 60
+_FIRMWARE_HEX_FILENAME = "firmware.hex"
+_PACKAGED_SKETCH = ("software.arduino_updates", "sample_firmware/motor_test")
+
+
+def _default_firmware_source() -> Path:
+    """Resolve the packaged sample sketch as a real filesystem path.
+
+    Only meaningful for a normal pip/pipx install (extracted to disk, not
+    zipimport) - which is the only way this project is ever deployed. If
+    the ``software.arduino_updates`` package itself can't be resolved
+    (only possible if this module were somehow imported from outside its
+    own package - not a real deployment scenario), fall back to a path
+    that simply won't exist; ``compiler.py``'s own ``is_dir()`` check then
+    raises a clear ``FirmwareNotFoundError`` at actual use time instead of
+    failing config loading itself over it.
+    """
+    package, relative = _PACKAGED_SKETCH
+    try:
+        return Path(str(files(package) / relative))
+    except ModuleNotFoundError:
+        return Path("/nonexistent/sample_firmware/motor_test")
 
 
 @dataclass(frozen=True)
@@ -56,13 +84,14 @@ class BoardProfile:
 
     mcu: str
     programmer: str
+    fqbn: str
     family: str = "avr"
 
 
 _BOARD_PROFILES: dict[str, BoardProfile] = {
-    "uno": BoardProfile(mcu="atmega328p", programmer="arduino"),
-    "nano": BoardProfile(mcu="atmega328p", programmer="arduino"),
-    "mega2560": BoardProfile(mcu="atmega2560", programmer="wiring"),
+    "uno": BoardProfile(mcu="atmega328p", programmer="arduino", fqbn="arduino:avr:uno"),
+    "nano": BoardProfile(mcu="atmega328p", programmer="arduino", fqbn="arduino:avr:nano"),
+    "mega2560": BoardProfile(mcu="atmega2560", programmer="wiring", fqbn="arduino:avr:mega"),
 }
 
 
@@ -80,6 +109,10 @@ class ArduinoConfig:
     flash_timeout_seconds: int
     verify_timeout_seconds: int
     avrdude_path: str
+    auto_compile: bool
+    firmware_source: Path
+    arduino_cli_path: str
+    compile_timeout_seconds: int
 
     @property
     def board_profile(self) -> BoardProfile:
@@ -94,13 +127,16 @@ class ArduinoConfig:
     @classmethod
     def from_env(cls) -> "ArduinoConfig":
         """Build configuration from environment variables, applying defaults."""
+        state_dir = Path(os.environ.get(_ENV_STATE_DIR, DEFAULT_STATE_DIR))
+        default_firmware_path = state_dir / _FIRMWARE_HEX_FILENAME
+
         return cls(
             enabled=_parse_bool(os.environ.get(_ENV_ENABLED), DEFAULT_ENABLED),
             board=os.environ.get(_ENV_BOARD, DEFAULT_BOARD).strip().lower(),
             port=os.environ.get(_ENV_PORT, DEFAULT_PORT).strip(),
             baud=int(os.environ.get(_ENV_BAUD, DEFAULT_BAUD)),
-            firmware_path=Path(os.environ.get(_ENV_FIRMWARE_PATH, DEFAULT_FIRMWARE_PATH)),
-            state_dir=Path(os.environ.get(_ENV_STATE_DIR, DEFAULT_STATE_DIR)),
+            firmware_path=Path(os.environ.get(_ENV_FIRMWARE_PATH, str(default_firmware_path))),
+            state_dir=state_dir,
             flash_retries=int(os.environ.get(_ENV_FLASH_RETRIES, DEFAULT_FLASH_RETRIES)),
             flash_timeout_seconds=int(
                 os.environ.get(_ENV_FLASH_TIMEOUT_SECONDS, DEFAULT_FLASH_TIMEOUT_SECONDS)
@@ -109,6 +145,14 @@ class ArduinoConfig:
                 os.environ.get(_ENV_VERIFY_TIMEOUT_SECONDS, DEFAULT_VERIFY_TIMEOUT_SECONDS)
             ),
             avrdude_path=os.environ.get(_ENV_AVRDUDE_PATH, DEFAULT_AVRDUDE_PATH),
+            auto_compile=_parse_bool(os.environ.get(_ENV_AUTO_COMPILE), DEFAULT_AUTO_COMPILE),
+            firmware_source=Path(
+                os.environ.get(_ENV_FIRMWARE_SOURCE, str(_default_firmware_source()))
+            ),
+            arduino_cli_path=os.environ.get(_ENV_ARDUINO_CLI_PATH, DEFAULT_ARDUINO_CLI_PATH),
+            compile_timeout_seconds=int(
+                os.environ.get(_ENV_COMPILE_TIMEOUT_SECONDS, DEFAULT_COMPILE_TIMEOUT_SECONDS)
+            ),
         )
 
 

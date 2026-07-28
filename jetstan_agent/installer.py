@@ -8,6 +8,7 @@ created is unwound in reverse order (LIFO) via the rollback stack.
 
 from __future__ import annotations
 
+import argparse
 import logging
 import os
 import shutil
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import Callable
 
 from jetstan_agent import system_checks
+from jetstan_agent.config import DEFAULT_PORT, DEFAULT_TOPIC_UPDATE
 from jetstan_agent.logger import configure_logging
 from jetstan_agent.service_unit import ServiceUnitConfig, render_unit_file
 from jetstan_agent.updater import current_version
@@ -69,10 +71,98 @@ class _RollbackStack:
                 logger.exception("Rollback step failed: %s", description)
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """Build the installer's argument parser.
+
+    All arguments are optional: with none given, install behaves exactly
+    as before (blank ``agent.env`` template, fill it in by hand). Passing
+    the three ``--mqtt-*`` credential flags together writes a working
+    config directly, collapsing first-time setup on a fresh Pi into one
+    command instead of "install, then SSH back in to edit a file."
+    """
+    parser = argparse.ArgumentParser(
+        prog="jetstan-agent-install",
+        description="Install jetstan-agent as a managed systemd service.",
+    )
+    parser.add_argument("--mqtt-host", help="HiveMQ Cloud host.")
+    parser.add_argument("--mqtt-username", help="MQTT username.")
+    parser.add_argument(
+        "--mqtt-password",
+        help="MQTT password. Visible in shell history and 'ps' output while "
+        "this command runs - prefer --mqtt-password-stdin when scripting this.",
+    )
+    parser.add_argument(
+        "--mqtt-password-stdin",
+        action="store_true",
+        help="Read the MQTT password from stdin instead of --mqtt-password "
+        "(avoids shell history / process-list exposure).",
+    )
+    parser.add_argument(
+        "--mqtt-port", type=int, default=DEFAULT_PORT, help=f"MQTT port (default: {DEFAULT_PORT})."
+    )
+    parser.add_argument(
+        "--mqtt-topic",
+        default=DEFAULT_TOPIC_UPDATE,
+        help=f"MQTT update topic (default: {DEFAULT_TOPIC_UPDATE}).",
+    )
+    return parser
+
+
+def _resolve_password(args: argparse.Namespace) -> None:
+    """Resolve the final password value into ``args.mqtt_password``, in place.
+
+    Keeps every downstream reference (validation, env-file rendering)
+    working against the single ``args.mqtt_password`` attribute without
+    needing to know which of the two flags supplied it.
+    """
+    if args.mqtt_password and args.mqtt_password_stdin:
+        raise InstallError("--mqtt-password and --mqtt-password-stdin are mutually exclusive.")
+    if args.mqtt_password_stdin:
+        args.mqtt_password = sys.stdin.readline().rstrip("\n")
+
+
+def _validate_credential_args(args: argparse.Namespace) -> None:
+    """The three credential values are all-or-nothing - a partial set is
+    almost certainly a typo (a forgotten flag), not an intentional blank
+    config, so it's rejected rather than silently falling back to blank."""
+    provided = (args.mqtt_host, args.mqtt_username, args.mqtt_password)
+    if any(provided) and not all(provided):
+        raise InstallError(
+            "--mqtt-host, --mqtt-username, and one of --mqtt-password / "
+            "--mqtt-password-stdin must be given together, or not at all."
+        )
+
+    # agent.env is a flat KEY=VALUE file (see _render_env_file); a value
+    # containing a newline would spill into the next line and corrupt it,
+    # silently producing a broken or unintended config.
+    for name, value in (
+        ("--mqtt-host", args.mqtt_host),
+        ("--mqtt-username", args.mqtt_username),
+        ("--mqtt-password", args.mqtt_password),
+        ("--mqtt-topic", args.mqtt_topic),
+    ):
+        if value and ("\n" in value or "\r" in value):
+            raise InstallError(f"{name} may not contain a newline.")
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     configure_logging()
+
+    try:
+        _resolve_password(args)
+        _validate_credential_args(args)
+    except InstallError as exc:
+        logger.error("Invalid arguments: %s", exc)
+        return 1
+
     rollback = _RollbackStack()
     env_file_existed = ENV_FILE.exists()
+    # Truthy, not "is not None": matches _validate_credential_args' and
+    # _ensure_env_file's own checks, so an edge case like `--mqtt-host ''`
+    # is treated identically (as "not supplied") everywhere, not just here.
+    credentials_supplied = bool(args.mqtt_host)
+    have_real_credentials = env_file_existed or credentials_supplied
 
     try:
         _check_prerequisites()
@@ -82,13 +172,13 @@ def main() -> int:
         _ensure_venv(rollback)
         _install_package_into_venv()
         _ensure_config_dir(rollback)
-        _ensure_env_file(rollback)
+        _ensure_env_file(rollback, args)
         _write_unit_file(rollback)
         _daemon_reload()
         _enable_service()
-        _start_service(strict=env_file_existed)
+        _start_service(strict=have_real_credentials)
 
-        if env_file_existed:
+        if have_real_credentials:
             _verify_running()
         else:
             logger.warning(
@@ -103,7 +193,7 @@ def main() -> int:
         rollback.unwind()
         return 1
 
-    _print_next_steps()
+    _print_next_steps(credentials_supplied=have_real_credentials)
     return 0
 
 
@@ -224,16 +314,31 @@ def _ensure_config_dir(rollback: _RollbackStack) -> None:
     rollback.push(f"remove {ETC_DIR}", lambda: shutil.rmtree(ETC_DIR, ignore_errors=True))
 
 
-def _ensure_env_file(rollback: _RollbackStack) -> None:
+def _ensure_env_file(rollback: _RollbackStack, args: argparse.Namespace) -> None:
     if ENV_FILE.exists():
         logger.info("Config already exists at %s (not overwritten).", ENV_FILE)
         return
 
-    template = files("jetstan_agent.templates").joinpath("agent.env.example").read_text()
-    _atomic_write(ENV_FILE, template)
+    if args.mqtt_host:
+        logger.info("Writing %s with the supplied MQTT credentials.", ENV_FILE)
+        content = _render_env_file(args)
+    else:
+        content = files("jetstan_agent.templates").joinpath("agent.env.example").read_text()
+
+    _atomic_write(ENV_FILE, content)
     os.chmod(ENV_FILE, 0o600)
     shutil.chown(ENV_FILE, user=SERVICE_USER, group=SERVICE_GROUP)
     rollback.push(f"remove {ENV_FILE}", lambda: ENV_FILE.unlink(missing_ok=True))
+
+
+def _render_env_file(args: argparse.Namespace) -> str:
+    return (
+        f"MQTT_HOST={args.mqtt_host}\n"
+        f"MQTT_PORT={args.mqtt_port}\n"
+        f"MQTT_USERNAME={args.mqtt_username}\n"
+        f"MQTT_PASSWORD={args.mqtt_password}\n"
+        f"MQTT_TOPIC={args.mqtt_topic}\n"
+    )
 
 
 def _write_unit_file(rollback: _RollbackStack) -> None:
@@ -315,13 +420,17 @@ def _run(
     return result
 
 
-def _print_next_steps() -> None:
+def _print_next_steps(credentials_supplied: bool) -> None:
     logger.info("=" * 60)
-    logger.info("jetstan-agent installed.")
-    logger.info("Next steps:")
-    logger.info("  1. Edit %s with your HiveMQ credentials.", ENV_FILE)
-    logger.info("  2. Run: sudo systemctl restart %s", SERVICE_NAME)
-    logger.info("  3. Check: jetstan-agent status / jetstan-agent logs")
+    if credentials_supplied:
+        logger.info("jetstan-agent installed and running.")
+        logger.info("Check: jetstan-agent status / jetstan-agent logs")
+    else:
+        logger.info("jetstan-agent installed.")
+        logger.info("Next steps:")
+        logger.info("  1. Edit %s with your HiveMQ credentials.", ENV_FILE)
+        logger.info("  2. Run: sudo systemctl restart %s", SERVICE_NAME)
+        logger.info("  3. Check: jetstan-agent status / jetstan-agent logs")
     logger.info("=" * 60)
 
 

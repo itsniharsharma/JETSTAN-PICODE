@@ -1,11 +1,16 @@
 """Arduino firmware OTA updates: discover, flash, and verify over USB serial.
 
-Public entrypoint for the rest of the OTA pipeline is :func:`sync_firmware_safe`
-- see that function's docstring for the startup-integration contract.
+:func:`check_and_flash` is what ``software/deployment/pipeline.py``'s
+``flash_arduino_firmware`` task calls - the DAG runner in
+``software/deployment/dag.py`` already provides the "never crash the
+caller" safety net, so the task itself uses the raising variant.
+:func:`sync_firmware_safe` is a standalone convenience wrapper with that
+same safety net built in, for calling this module directly outside the
+DAG (scripts, a REPL, a future manual CLI subcommand).
 
 Board-family support is added by registering a new :class:`BoardFlasher` in
-``flasher.py`` (see requirement 11 in the module design: STM32/ESP32/RP2040
-support should never require changes here or in ``jetstan_agent``).
+``flasher.py`` - adding STM32/ESP32/RP2040 support later never requires
+changes here or in ``jetstan_agent``.
 """
 
 from __future__ import annotations
@@ -42,9 +47,10 @@ def check_and_flash(config: ArduinoConfig | None = None) -> ArduinoSyncResult:
     """Discover, flash (if changed), and verify Arduino firmware.
 
     Raises :class:`ArduinoUpdateError` (or a subclass) on any failure -
-    use this directly when the caller wants to handle specific failure
-    modes. For the OTA startup path, use :func:`sync_firmware_safe`
-    instead, which never raises.
+    this is the version used inside the deployment DAG (see the module
+    docstring), where the DAG runner itself handles catching, logging,
+    and not crashing the caller. Calling this directly and outside the
+    DAG, use :func:`sync_firmware_safe` instead, which never raises.
     """
     config = config or ArduinoConfig.from_env()
 

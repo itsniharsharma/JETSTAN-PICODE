@@ -70,26 +70,29 @@ def _run() -> int:
         logger.error("Configuration error: %s", exc)
         return 1
 
-    _sync_arduino_firmware()
+    _run_deployment_pipeline()
 
     JetstanAgent(config=config).run()
     return 0
 
 
-def _sync_arduino_firmware() -> None:
-    """Best-effort Arduino firmware check/flash before the MQTT loop starts.
+def _run_deployment_pipeline() -> None:
+    """Best-effort post-update deployment steps before the MQTT loop starts.
 
     Optional and self-contained, the same way ``software.handlers``
-    custom MQTT commands are: if ``software.arduino_updates`` isn't
-    present, this is a no-op, and any failure inside it is already
-    caught and logged by ``sync_firmware_safe`` itself - the OTA agent
-    must start regardless of Arduino hardware state.
+    custom MQTT commands are: if ``software.deployment`` isn't present,
+    this is a no-op, and any failure inside it is already caught and
+    logged by ``run_deployment_dag`` itself - the OTA agent must start
+    regardless of what this pipeline does. Deliberately generic:
+    ``jetstan_agent`` has no idea what's actually in the pipeline (today
+    that's Arduino firmware; that's ``software/deployment/pipeline.py``'s
+    business, not this file's).
     """
     try:
-        from software.arduino_updates import sync_firmware_safe
+        from software.deployment import run_deployment_dag
     except ImportError:
         return
-    sync_firmware_safe()
+    run_deployment_dag()
 
 
 if __name__ == "__main__":

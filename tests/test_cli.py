@@ -72,45 +72,45 @@ def test_logs_respects_lines_and_no_follow_flags(mocker) -> None:
 
 def test_run_returns_error_and_never_starts_agent_on_bad_config(mocker) -> None:
     mocker.patch("jetstan_agent.cli.MQTTConfig.from_env", side_effect=ConfigError("bad config"))
-    sync = mocker.patch("jetstan_agent.cli._sync_arduino_firmware")
+    pipeline = mocker.patch("jetstan_agent.cli._run_deployment_pipeline")
     agent_cls = mocker.patch("jetstan_agent.cli.JetstanAgent")
 
     assert _run() == 1
-    sync.assert_not_called()
+    pipeline.assert_not_called()
     agent_cls.assert_not_called()
 
 
-def test_run_syncs_arduino_firmware_before_starting_the_agent(mocker) -> None:
+def test_run_runs_deployment_pipeline_before_starting_the_agent(mocker) -> None:
     mocker.patch("jetstan_agent.cli.MQTTConfig.from_env", return_value="fake-config")
-    sync = mocker.patch("jetstan_agent.cli._sync_arduino_firmware")
+    pipeline = mocker.patch("jetstan_agent.cli._run_deployment_pipeline")
     agent_cls = mocker.patch("jetstan_agent.cli.JetstanAgent")
 
     assert _run() == 0
-    sync.assert_called_once()
+    pipeline.assert_called_once()
     agent_cls.assert_called_once_with(config="fake-config")
     agent_cls.return_value.run.assert_called_once()
 
 
-def test_sync_arduino_firmware_is_a_no_op_when_software_package_missing(mocker) -> None:
-    from jetstan_agent.cli import _sync_arduino_firmware
+def test_deployment_pipeline_is_a_no_op_when_software_package_missing(mocker) -> None:
+    from jetstan_agent.cli import _run_deployment_pipeline
 
     real_import = builtins.__import__
 
     def fake_import(name, *args, **kwargs):
-        if name == "software.arduino_updates":
-            raise ImportError("no module named software.arduino_updates")
+        if name == "software.deployment":
+            raise ImportError("no module named software.deployment")
         return real_import(name, *args, **kwargs)
 
     mocker.patch("builtins.__import__", side_effect=fake_import)
 
-    _sync_arduino_firmware()  # must not raise
+    _run_deployment_pipeline()  # must not raise
 
 
-def test_sync_arduino_firmware_delegates_to_sync_firmware_safe(mocker) -> None:
-    from jetstan_agent.cli import _sync_arduino_firmware
+def test_deployment_pipeline_delegates_to_run_deployment_dag(mocker) -> None:
+    from jetstan_agent.cli import _run_deployment_pipeline
 
-    sync_firmware_safe = mocker.patch("software.arduino_updates.sync_firmware_safe")
+    run_deployment_dag = mocker.patch("software.deployment.run_deployment_dag")
 
-    _sync_arduino_firmware()
+    _run_deployment_pipeline()
 
-    sync_firmware_safe.assert_called_once()
+    run_deployment_dag.assert_called_once()

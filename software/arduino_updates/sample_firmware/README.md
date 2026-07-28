@@ -6,28 +6,28 @@ pipeline (see `software/arduino_updates/`). It drives a motor driver's
 serial commands and no telemetry — if the motor is turning slowly and
 steadily after a deploy, the pipeline worked end-to-end.
 
-This repo ships the `.ino` source only. Compiling Arduino sketches needs
-the AVR toolchain (`avr-gcc`, board core files), which isn't part of this
-Python package — compile it wherever you have the Arduino IDE or
-`arduino-cli` installed, then copy the resulting `.hex` onto the Pi.
+## Normal workflow: you don't compile this by hand
 
-## Compile with `arduino-cli`
+By default (`ARDUINO_AUTO_COMPILE=true`, the default), the agent compiles
+this sketch itself via `arduino-cli` on every restart (skipping the
+compile if the source hasn't changed), then flashes and verifies it if the
+output changed. As long as the one-time host setup in
+[INSTALL.md](../../../INSTALL.md) has been done once (`avrdude` +
+`arduino-cli` installed), editing this `.ino`, bumping the package
+version, and `python -m twine upload dist/*` is the entire workflow — no
+SSH, no manual `arduino-cli`/`cp` commands. See `software/arduino_updates/compiler.py`.
+
+## Manual workflow (only if `ARDUINO_AUTO_COMPILE=false`)
+
+If you've disabled on-device compiling — e.g. testing a different board's
+build system — you're responsible for compiling and deploying the `.hex`
+yourself:
 
 ```bash
 arduino-cli core install arduino:avr
 arduino-cli compile --fqbn arduino:avr:uno motor_test --output-dir build
-```
-
-This produces `build/motor_test.ino.hex`.
-
-## Deploy it
-
-Copy the compiled `.hex` to wherever `ARDUINO_FIRMWARE_PATH` points on the
-Pi (default `/etc/jetstan/firmware.hex`):
-
-```bash
 scp build/motor_test.ino.hex pi@<pi-host>:/tmp/firmware.hex
-ssh pi@<pi-host> 'sudo mv /tmp/firmware.hex /etc/jetstan/firmware.hex'
+ssh pi@<pi-host> 'sudo mv /tmp/firmware.hex $ARDUINO_FIRMWARE_PATH'
 ```
 
 On the next `jetstan-agent` startup (or `sudo systemctl restart jetstan-agent`),

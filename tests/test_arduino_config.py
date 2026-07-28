@@ -22,6 +22,10 @@ def _clear_arduino_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "ARDUINO_FLASH_TIMEOUT_SECONDS",
         "ARDUINO_VERIFY_TIMEOUT_SECONDS",
         "ARDUINO_AVRDUDE_PATH",
+        "ARDUINO_AUTO_COMPILE",
+        "ARDUINO_FIRMWARE_SOURCE",
+        "ARDUINO_CLI_PATH",
+        "ARDUINO_COMPILE_TIMEOUT_SECONDS",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -35,9 +39,44 @@ def test_from_env_defaults_to_disabled_with_sane_defaults(monkeypatch: pytest.Mo
     assert config.board == "uno"
     assert config.port == "auto"
     assert config.baud == 115200
-    assert config.firmware_path == Path("/etc/jetstan/firmware.hex")
     assert config.state_dir == Path("/var/lib/jetstan")
     assert config.flash_retries == 3
+    # Default firmware_path lives under state_dir (always writable by the
+    # unprivileged service), not /etc/jetstan (root-owned, holds secrets).
+    assert config.firmware_path == Path("/var/lib/jetstan/firmware.hex")
+    assert config.auto_compile is True
+    assert config.arduino_cli_path == "arduino-cli"
+    assert config.compile_timeout_seconds == 60
+    # Packaged sample sketch, resolved without needing SKETCH_DIR gymnastics.
+    assert config.firmware_source.name == "motor_test"
+    assert config.firmware_source.is_dir()
+
+
+def test_firmware_path_default_follows_custom_state_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_arduino_env(monkeypatch)
+    monkeypatch.setenv("ARDUINO_STATE_DIR", "/custom/state")
+
+    config = ArduinoConfig.from_env()
+
+    assert config.firmware_path == Path("/custom/state/firmware.hex")
+
+
+def test_firmware_path_explicit_override_wins_over_state_dir_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_arduino_env(monkeypatch)
+    monkeypatch.setenv("ARDUINO_FIRMWARE_PATH", "/etc/jetstan/firmware.hex")
+
+    config = ArduinoConfig.from_env()
+
+    assert config.firmware_path == Path("/etc/jetstan/firmware.hex")
+
+
+def test_auto_compile_can_be_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_arduino_env(monkeypatch)
+    monkeypatch.setenv("ARDUINO_AUTO_COMPILE", "false")
+
+    assert ArduinoConfig.from_env().auto_compile is False
 
 
 def test_from_env_reads_explicit_values(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -100,11 +139,16 @@ def test_every_registered_board_profile_is_resolvable() -> None:
             board=name,
             port="auto",
             baud=115200,
-            firmware_path=Path("/etc/jetstan/firmware.hex"),
+            firmware_path=Path("/var/lib/jetstan/firmware.hex"),
             state_dir=Path("/var/lib/jetstan"),
             flash_retries=3,
             flash_timeout_seconds=60,
             verify_timeout_seconds=30,
             avrdude_path="avrdude",
+            auto_compile=True,
+            firmware_source=Path("/opt/jetstan/sketch"),
+            arduino_cli_path="arduino-cli",
+            compile_timeout_seconds=60,
         )
         assert config.board_profile.mcu
+        assert config.board_profile.fqbn.startswith("arduino:avr:")

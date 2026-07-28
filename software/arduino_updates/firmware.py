@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from software.arduino_updates.exceptions import FirmwareNotFoundError
+from software.arduino_updates.state_store import FingerprintStateStore
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +45,7 @@ def _fingerprint(path: Path) -> str:
     return digest.hexdigest()
 
 
-class FirmwareStateStore:
+class FirmwareStateStore(FingerprintStateStore):
     """Persists the fingerprint of the last successfully flashed firmware.
 
     Lives under the systemd unit's ``StateDirectory`` (``/var/lib/jetstan``
@@ -54,21 +55,7 @@ class FirmwareStateStore:
     """
 
     def __init__(self, state_dir: Path) -> None:
-        self._path = state_dir / _STATE_FILENAME
-
-    def read(self) -> str | None:
-        try:
-            content = self._path.read_text().strip()
-        except FileNotFoundError:
-            return None
-        return content or None
-
-    def write(self, fingerprint: str) -> None:
-        """Write ``fingerprint`` atomically (write-then-rename, like installer.py)."""
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self._path.with_suffix(".tmp")
-        tmp_path.write_text(fingerprint)
-        tmp_path.replace(self._path)
+        super().__init__(state_dir, _STATE_FILENAME)
 
     def needs_flash(self, firmware: Firmware) -> bool:
         return self.read() != firmware.fingerprint

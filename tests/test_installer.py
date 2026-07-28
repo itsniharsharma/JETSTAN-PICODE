@@ -64,7 +64,7 @@ def rig(tmp_path, mocker):
 
 
 def test_fresh_install_creates_account_venv_config_and_unit(rig) -> None:
-    result = installer.main()
+    result = installer.main([])
 
     assert result == 0
     assert any(cmd[:1] == ["groupadd"] for cmd in rig.run_calls)
@@ -79,7 +79,7 @@ def test_fresh_install_creates_account_venv_config_and_unit(rig) -> None:
 def test_dialout_group_membership_granted_when_group_exists(rig) -> None:
     rig.group_exists.return_value = True
 
-    installer.main()
+    installer.main([])
 
     assert any(
         cmd == ["usermod", "-aG", "dialout", "jetstan"] for cmd in rig.run_calls
@@ -89,13 +89,13 @@ def test_dialout_group_membership_granted_when_group_exists(rig) -> None:
 def test_dialout_group_membership_skipped_when_group_absent(rig) -> None:
     rig.group_exists.return_value = False
 
-    installer.main()
+    installer.main([])
 
     assert not any(cmd[:1] == ["usermod"] for cmd in rig.run_calls)
 
 
 def test_fresh_install_skips_verification_with_blank_credentials(rig, caplog) -> None:
-    result = installer.main()
+    result = installer.main([])
 
     assert result == 0
     assert not any(cmd[:2] == ["systemctl", "is-active"] for cmd in rig.run_calls)
@@ -103,7 +103,7 @@ def test_fresh_install_skips_verification_with_blank_credentials(rig, caplog) ->
 
 
 def test_rerun_is_idempotent_and_does_not_touch_existing_config(rig) -> None:
-    installer.main()
+    installer.main([])
     first_unit_content = installer.UNIT_PATH.read_text()
     installer.ENV_FILE.write_text("MQTT_HOST=already-configured.example.com\n")
     rig.run_calls.clear()
@@ -112,7 +112,7 @@ def test_rerun_is_idempotent_and_does_not_touch_existing_config(rig) -> None:
     rig.user_exists.return_value = True
     rig.group_exists.return_value = True
 
-    result = installer.main()
+    result = installer.main([])
 
     assert result == 0
     assert not any(cmd[:1] == ["useradd"] for cmd in rig.run_calls)
@@ -124,7 +124,7 @@ def test_existing_config_triggers_real_startup_verification(rig) -> None:
     installer.ETC_DIR.mkdir(parents=True)
     installer.ENV_FILE.write_text("MQTT_HOST=already-configured.example.com\n")
 
-    result = installer.main()
+    result = installer.main([])
 
     assert result == 0
     assert any(cmd[:2] == ["systemctl", "is-active"] for cmd in rig.run_calls)
@@ -145,7 +145,7 @@ def test_failure_rolls_back_everything_created_this_run(rig, mocker) -> None:
 
     mocker.patch.object(installer.subprocess, "run", side_effect=fake_run)
 
-    result = installer.main()
+    result = installer.main([])
 
     assert result == 1
     assert not installer.ENV_FILE.exists()
@@ -155,10 +155,142 @@ def test_failure_rolls_back_everything_created_this_run(rig, mocker) -> None:
     assert any(cmd[:1] == ["userdel"] for cmd in rig.run_calls)
 
 
+def test_credential_flags_write_populated_env_and_verify_running(rig) -> None:
+    result = installer.main(
+        [
+            "--mqtt-host",
+            "broker.example.com",
+            "--mqtt-username",
+            "demo-user",
+            "--mqtt-password",
+            "demo-pass",
+        ]
+    )
+
+    assert result == 0
+    content = installer.ENV_FILE.read_text()
+    assert "MQTT_HOST=broker.example.com" in content
+    assert "MQTT_USERNAME=demo-user" in content
+    assert "MQTT_PASSWORD=demo-pass" in content
+    assert "MQTT_PORT=8883" in content
+    # Real credentials supplied -> strict start + real verification, not the
+    # blank-credential "expected to fail" tolerance path.
+    assert any(cmd[:2] == ["systemctl", "is-active"] for cmd in rig.run_calls)
+
+
+def test_credential_flags_respect_custom_port_and_topic(rig) -> None:
+    installer.main(
+        [
+            "--mqtt-host",
+            "broker.example.com",
+            "--mqtt-username",
+            "demo-user",
+            "--mqtt-password",
+            "demo-pass",
+            "--mqtt-port",
+            "1883",
+            "--mqtt-topic",
+            "custom/topic",
+        ]
+    )
+
+    content = installer.ENV_FILE.read_text()
+    assert "MQTT_PORT=1883" in content
+    assert "MQTT_TOPIC=custom/topic" in content
+
+
+def test_credential_flags_do_not_overwrite_existing_config(rig) -> None:
+    installer.ETC_DIR.mkdir(parents=True)
+    installer.ENV_FILE.write_text("MQTT_HOST=already-configured.example.com\n")
+
+    installer.main(
+        [
+            "--mqtt-host",
+            "new-host.example.com",
+            "--mqtt-username",
+            "u",
+            "--mqtt-password",
+            "p",
+        ]
+    )
+
+    assert installer.ENV_FILE.read_text() == "MQTT_HOST=already-configured.example.com\n"
+
+
+def test_partial_credential_flags_are_rejected(rig) -> None:
+    result = installer.main(["--mqtt-host", "broker.example.com"])
+
+    assert result == 1
+    assert not installer.ENV_FILE.exists()
+
+
+def test_mqtt_password_stdin_reads_password_from_stdin(rig, mocker) -> None:
+    mocker.patch.object(installer.sys, "stdin", mocker.Mock(readline=lambda: "secret-from-stdin\n"))
+
+    result = installer.main(
+        [
+            "--mqtt-host",
+            "broker.example.com",
+            "--mqtt-username",
+            "demo-user",
+            "--mqtt-password-stdin",
+        ]
+    )
+
+    assert result == 0
+    assert "MQTT_PASSWORD=secret-from-stdin" in installer.ENV_FILE.read_text()
+
+
+def test_mqtt_password_and_password_stdin_together_are_rejected(rig) -> None:
+    result = installer.main(
+        [
+            "--mqtt-host",
+            "broker.example.com",
+            "--mqtt-username",
+            "demo-user",
+            "--mqtt-password",
+            "p",
+            "--mqtt-password-stdin",
+        ]
+    )
+
+    assert result == 1
+    assert not installer.ENV_FILE.exists()
+
+
+def test_empty_string_mqtt_host_is_treated_as_not_supplied(rig) -> None:
+    """An explicit --mqtt-host '' with real username/password is a partial
+    (invalid) credential set, not a blank one - guards against
+    'credentials_supplied' and '_ensure_env_file' disagreeing on
+    truthiness for this edge case."""
+    result = installer.main(
+        ["--mqtt-host", "", "--mqtt-username", "demo-user", "--mqtt-password", "demo-pass"]
+    )
+
+    assert result == 1
+    assert not installer.ENV_FILE.exists()
+
+
+def test_credential_value_containing_newline_is_rejected(rig) -> None:
+    result = installer.main(
+        [
+            "--mqtt-host",
+            "broker.example.com",
+            "--mqtt-username",
+            "demo-user",
+            "--mqtt-password",
+            "bad\npassword",
+        ]
+    )
+
+    assert result == 1
+    assert not installer.ENV_FILE.exists()
+
+
 def test_missing_root_fails_before_touching_anything(rig) -> None:
     installer.system_checks.is_root.return_value = False
 
-    result = installer.main()
+    result = installer.main([])
 
     assert result == 1
     assert not installer.ENV_FILE.exists()

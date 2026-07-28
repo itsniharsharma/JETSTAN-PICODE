@@ -33,6 +33,10 @@ class UnsupportedBoardError(ArduinoUpdateError):
     """ARDUINO_BOARD (or its family) has no registered profile/flasher."""
 
 
+class CompileError(ArduinoUpdateError):
+    """The sketch could not be compiled: toolchain missing, or a build failure."""
+
+
 class FlashTimeoutError(ArduinoUpdateError):
     """The flashing tool did not complete within the configured timeout."""
 

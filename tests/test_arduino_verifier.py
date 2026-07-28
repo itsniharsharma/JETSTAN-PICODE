@@ -25,6 +25,10 @@ def _config() -> ArduinoConfig:
         flash_timeout_seconds=60,
         verify_timeout_seconds=30,
         avrdude_path="avrdude",
+        auto_compile=True,
+        firmware_source=Path("/opt/jetstan/sketch"),
+        arduino_cli_path="arduino-cli",
+        compile_timeout_seconds=60,
     )
 
 
