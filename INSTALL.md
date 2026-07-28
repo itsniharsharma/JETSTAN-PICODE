@@ -143,7 +143,9 @@ of an unattended script.
 If the pip upgrade fails (bad version, network blip), the agent logs the
 error and keeps running the current version — nothing is torn down.
 If the message names a version that's already running, it's a no-op
-(safe against duplicate/retained MQTT deliveries).
+(safe against duplicate/retained MQTT deliveries). If the upgrade
+*succeeds* but the new version turns out to be broken, see "A bad release
+can't take a device permanently offline" below — that's handled too.
 
 ## Uninstalling
 
@@ -154,20 +156,72 @@ sudo jetstan-agent-uninstall --purge-state             # also deletes /opt/jetst
 sudo jetstan-agent-uninstall --purge-config --purge-state   # full removal
 ```
 
-## Reliability details, briefly
+## Reliability details
 
 - `Restart=always` + `RestartSec=5`: any crash or clean exit restarts
   the service after 5s.
 - `WatchdogSec=60`: the agent pings systemd every ~30s while its MQTT
   loop is alive; if it ever hangs (not just crashes), systemd restarts
   it too.
-- `StartLimitBurst=5` / `StartLimitIntervalSec=120`: if something is
-  genuinely broken and it crash-loops more than 5 times in 2 minutes,
-  systemd stops trying rather than looping forever.
+- `StartLimitBurst=8` / `StartLimitIntervalSec=120`: if something is
+  genuinely broken and it crash-loops more than 8 times in 2 minutes,
+  systemd stops trying rather than looping forever. Set deliberately
+  above the automatic-rollback threshold below, with margin — see there
+  for why the exact numbers matter.
 - The service runs as an unprivileged `jetstan` user with heavy systemd
   sandboxing (`ProtectSystem=strict`, no new privileges, no device/kernel
   access, etc.) — the only writable path is its own venv, which is what
   lets self-upgrade work without weakening anything else.
+
+### A bad release can't take a device permanently offline
+
+`Restart=always` on its own has a gap: if a *newly installed* release
+crashes on startup, systemd just keeps relaunching the same broken code,
+burns through its restart budget in under a minute, then gives up
+entirely — the unit sits dead, unreachable by design (SSH is your only
+way back in at that point). That defeats the actual point of having an
+OTA channel.
+
+`ExecStart=` doesn't invoke the agent directly — it invokes
+`/opt/jetstan/supervisor.py`, a small file `jetstan-agent-install` writes
+once, deliberately *outside* `/opt/jetstan/venv`, the only path
+`pip install --upgrade jetstan-agent` ever touches. That's what lets it
+survive a release that breaks at import time, which a fix living inside
+the upgraded package itself couldn't. It launches the real agent as a
+child process; if the *same* version fails 3 times in a row, it
+automatically `pip install`s back to the previously-running version
+instead of retrying the broken one a 4th time, and restarts into it. A
+version is only considered "safe" once it successfully connects to
+MQTT — a version that connects fine and crashes hours later for an
+unrelated reason is never rolled back; only a version that never proved
+itself healthy in the first place is a rollback candidate. If the
+rollback target *also* keeps failing, the supervisor stops intervening
+and lets it settle into systemd's normal failed state — an honest,
+loudly-logged signal for a human to SSH in, not an infinite ping-pong
+between two bad versions or a silent brick either way.
+
+### Every OTA push only ever touches this package's own code
+
+`pip install --upgrade jetstan-agent` runs with `--no-deps`, and every
+dependency in `pyproject.toml` is pinned to an exact version, not a
+range. Without both of these, a routine push could silently pull in a
+new transitive dependency release (e.g. `paho-mqtt`) that was never
+tested against this codebase — on a push that didn't even touch
+`jetstan-agent`'s own code. Bumping a dependency is now a deliberate,
+tested part of a normal release (bump the pin,
+`scripts/jetstan_deploy.py`'s test gate covers it) rather than something
+that can change underneath a live fleet on its own schedule.
+
+### Every device gets its own MQTT identity by default
+
+Two devices sharing one MQTT `client_id` isn't a hypothetical — it's
+already happened once during this project's own testing: the broker
+disconnects whichever connection is older the instant a second one
+claims the same ID. The default `client_id` is now derived per-machine
+(from `/etc/machine-id`), not a fixed string, so this can't happen from
+two otherwise-identical installs. Set `JETSTAN_MQTT_CLIENT_ID` explicitly
+in `agent.env` only if you need a specific, human-meaningful ID (e.g.
+matching a fleet inventory system) — the default is safe to leave alone.
 
 ## Arduino firmware updates (optional)
 

@@ -83,6 +83,19 @@ def test_handle_connect_subscribes_to_update_topic(mocker) -> None:
     notify_ready.assert_called_once()
 
 
+def test_handle_connect_marks_update_healthy_on_success(mocker) -> None:
+    """The same 'proven alive' moment as notify_ready - this boot is no
+    longer a rollback candidate for supervisor.py once this fires."""
+    client, mock_paho_client = _build_client(mocker)
+    reason_code = MagicMock(is_failure=False)
+    mocker.patch("jetstan_agent.mqtt.sd_notify.notify_ready")
+    mark_healthy = mocker.patch("jetstan_agent.mqtt.updater.mark_update_healthy")
+
+    client._handle_connect(mock_paho_client, None, MagicMock(), reason_code, None)
+
+    mark_healthy.assert_called_once()
+
+
 def test_handle_connect_does_not_notify_ready_on_failure(mocker) -> None:
     client, mock_paho_client = _build_client(mocker)
     reason_code = MagicMock(is_failure=True)
@@ -91,6 +104,17 @@ def test_handle_connect_does_not_notify_ready_on_failure(mocker) -> None:
     client._handle_connect(mock_paho_client, None, MagicMock(), reason_code, None)
 
     notify_ready.assert_not_called()
+
+
+def test_handle_connect_does_not_mark_healthy_on_failure(mocker) -> None:
+    client, mock_paho_client = _build_client(mocker)
+    reason_code = MagicMock(is_failure=True)
+    mocker.patch("jetstan_agent.mqtt.sd_notify.notify_ready")
+    mark_healthy = mocker.patch("jetstan_agent.mqtt.updater.mark_update_healthy")
+
+    client._handle_connect(mock_paho_client, None, MagicMock(), reason_code, None)
+
+    mark_healthy.assert_not_called()
 
 
 def test_handle_message_forwards_topic_and_payload(mocker) -> None:

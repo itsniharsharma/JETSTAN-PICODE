@@ -12,6 +12,7 @@ import abc
 import logging
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -75,6 +76,7 @@ class AVRDudeFlasher(BoardFlasher):
                         f"avrdude did not complete within {config.flash_timeout_seconds}s "
                         f"after {config.flash_retries} attempt(s)."
                     )
+                _wait_before_retry(config.flash_retry_delay_seconds)
                 continue
 
             if result.returncode == 0:
@@ -92,6 +94,8 @@ class AVRDudeFlasher(BoardFlasher):
                 result.returncode,
                 last_error,
             )
+            if attempt < config.flash_retries:
+                _wait_before_retry(config.flash_retry_delay_seconds)
 
         raise FlashError(f"avrdude failed after {config.flash_retries} attempt(s): {last_error}")
 
@@ -129,6 +133,14 @@ class AVRDudeFlasher(BoardFlasher):
             "-U",
             f"flash:{operation}:{firmware.path}:i",
         ]
+
+
+def _wait_before_retry(delay_seconds: int) -> None:
+    """Pace retries: a failed/interrupted write can leave an AVR
+    bootloader needing a moment to recover, not just a resend."""
+    if delay_seconds > 0:
+        logger.debug("Waiting %ds before retrying...", delay_seconds)
+        time.sleep(delay_seconds)
 
 
 def _run_avrdude(command: list[str], timeout_seconds: int) -> subprocess.CompletedProcess:

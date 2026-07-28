@@ -32,6 +32,7 @@ def rig(tmp_path, mocker):
     """
     mocker.patch.object(installer, "OPT_DIR", tmp_path / "opt" / "jetstan")
     mocker.patch.object(installer, "VENV_DIR", tmp_path / "opt" / "jetstan" / "venv")
+    mocker.patch.object(installer, "SUPERVISOR_PATH", tmp_path / "opt" / "jetstan" / "supervisor.py")
     mocker.patch.object(installer, "ETC_DIR", tmp_path / "etc" / "jetstan")
     mocker.patch.object(installer, "ENV_FILE", tmp_path / "etc" / "jetstan" / "agent.env")
     mocker.patch.object(installer, "UNIT_PATH", tmp_path / "systemd" / "jetstan-agent.service")
@@ -74,6 +75,30 @@ def test_fresh_install_creates_account_venv_config_and_unit(rig) -> None:
     assert installer.ENV_FILE.exists()
     assert installer.UNIT_PATH.exists()
     assert "ExecStart=" in installer.UNIT_PATH.read_text()
+
+
+def test_fresh_install_writes_supervisor_and_points_exec_start_at_it(rig) -> None:
+    """The rollback supervisor (see supervisor.py's own docstring for why
+    it must be a separate, never-upgraded file) has to actually be
+    written and actually be what the unit launches - not just present
+    alongside an ExecStart= that still points at the old target."""
+    installer.main([])
+
+    assert installer.SUPERVISOR_PATH.exists()
+    assert "def decide_and_run" in installer.SUPERVISOR_PATH.read_text()
+    assert str(installer.SUPERVISOR_PATH) in installer.UNIT_PATH.read_text()
+
+
+def test_supervisor_is_resynced_on_every_install_run(rig) -> None:
+    """Unlike agent.env (user config, never overwritten), the supervisor
+    is project infrastructure - always rewritten so a reinstall always
+    syncs it to whatever this installed version ships."""
+    installer.SUPERVISOR_PATH.parent.mkdir(parents=True, exist_ok=True)
+    installer.SUPERVISOR_PATH.write_text("# stale placeholder from an older version\n")
+
+    installer.main([])
+
+    assert "def decide_and_run" in installer.SUPERVISOR_PATH.read_text()
 
 
 def test_dialout_group_membership_granted_when_group_exists(rig) -> None:

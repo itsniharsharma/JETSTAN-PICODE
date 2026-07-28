@@ -16,7 +16,7 @@ from typing import Callable
 
 import paho.mqtt.client as mqtt
 
-from jetstan_agent import sd_notify
+from jetstan_agent import sd_notify, updater
 from jetstan_agent.config import MQTTConfig
 
 logger = logging.getLogger(__name__)
@@ -121,6 +121,11 @@ class MQTTClient:
         client.subscribe(self._config.topic_update)
         logger.info("Subscribed to '%s'.", self._config.topic_update)
         sd_notify.notify_ready()
+        # Same "proven alive" moment as the readiness signal above: this
+        # boot is no longer a rollback candidate for supervisor.py, even
+        # if it were to crash later for an unrelated reason - see
+        # updater.mark_update_healthy's docstring.
+        updater.mark_update_healthy()
 
     def _handle_disconnect(
         self,

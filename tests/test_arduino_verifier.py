@@ -22,6 +22,7 @@ def _config() -> ArduinoConfig:
         firmware_path=Path("/etc/jetstan/firmware.hex"),
         state_dir=Path("/var/lib/jetstan"),
         flash_retries=3,
+        flash_retry_delay_seconds=0,
         flash_timeout_seconds=60,
         verify_timeout_seconds=30,
         avrdude_path="avrdude",

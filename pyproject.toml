@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jetstan-agent"
-version = "0.1.22"
+version = "0.2.1"
 description = "Production-grade OTA agent for Linux-based vehicles — MQTT communication backbone."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -23,10 +23,19 @@ classifiers = [
     "Topic :: System :: Networking",
 ]
 dependencies = [
-    "paho-mqtt>=2.1.0,<3.0.0",
-    "python-dotenv>=1.0.0,<2.0.0",
-    "fastapi>=0.110.0,<1.0.0",
-    "uvicorn>=0.29.0,<1.0.0",
+    # Exact pins, not ranges: apply_update() passes --no-deps precisely so
+    # dependencies never change on an OTA push regardless (see
+    # updater.py's _run_pip_upgrade docstring) - these pins are what make
+    # `jetstan-agent-install`/a from-scratch `pip install` reproduce the
+    # exact combination that's actually been tested, instead of silently
+    # picking up whatever the latest compatible release happens to be on
+    # install day. Bumping any of these is a deliberate part of a normal
+    # release: change the pin, let scripts/jetstan_deploy.py's test gate
+    # cover it, same as any other code change.
+    "paho-mqtt==2.1.0",
+    "python-dotenv==1.2.2",
+    "fastapi==0.140.7",
+    "uvicorn==0.51.0",
 ]
 
 [project.optional-dependencies]
@@ -51,7 +60,7 @@ Repository = "https://github.com/PICODE-Labs/JETSTAN-PICODE"
 include = ["jetstan_agent*", "software*"]
 
 [tool.setuptools.package-data]
-"jetstan_agent.templates" = ["*.template", "*.example"]
+"jetstan_agent.templates" = ["*.template", "*.example", "supervisor.py"]
 "software.frontend" = ["*.html"]
 "software.arduino_updates" = [
     "sample_firmware/README.md",

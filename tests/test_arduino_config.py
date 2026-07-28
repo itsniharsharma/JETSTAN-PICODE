@@ -19,6 +19,7 @@ def _clear_arduino_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "ARDUINO_FIRMWARE_PATH",
         "ARDUINO_STATE_DIR",
         "ARDUINO_FLASH_RETRIES",
+        "ARDUINO_FLASH_RETRY_DELAY_SECONDS",
         "ARDUINO_FLASH_TIMEOUT_SECONDS",
         "ARDUINO_VERIFY_TIMEOUT_SECONDS",
         "ARDUINO_AVRDUDE_PATH",
@@ -42,6 +43,7 @@ def test_from_env_defaults_to_disabled_with_sane_defaults(monkeypatch: pytest.Mo
     assert config.baud == 115200
     assert config.state_dir == Path("/var/lib/jetstan")
     assert config.flash_retries == 3
+    assert config.flash_retry_delay_seconds == 3
     # Default firmware_path lives under state_dir (always writable by the
     # unprivileged service), not /etc/jetstan (root-owned, holds secrets).
     assert config.firmware_path == Path("/var/lib/jetstan/firmware.hex")
@@ -103,6 +105,13 @@ def test_auto_compile_can_be_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ARDUINO_AUTO_COMPILE", "false")
 
     assert ArduinoConfig.from_env().auto_compile is False
+
+
+def test_flash_retry_delay_seconds_is_configurable(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_arduino_env(monkeypatch)
+    monkeypatch.setenv("ARDUINO_FLASH_RETRY_DELAY_SECONDS", "10")
+
+    assert ArduinoConfig.from_env().flash_retry_delay_seconds == 10
 
 
 def test_from_env_reads_explicit_values(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -168,6 +177,7 @@ def test_every_registered_board_profile_is_resolvable() -> None:
             firmware_path=Path("/var/lib/jetstan/firmware.hex"),
             state_dir=Path("/var/lib/jetstan"),
             flash_retries=3,
+            flash_retry_delay_seconds=0,
             flash_timeout_seconds=60,
             verify_timeout_seconds=30,
             avrdude_path="avrdude",

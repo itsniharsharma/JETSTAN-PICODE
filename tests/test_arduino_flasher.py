@@ -27,6 +27,7 @@ def _config(**overrides) -> ArduinoConfig:
         firmware_path=Path("/etc/jetstan/firmware.hex"),
         state_dir=Path("/var/lib/jetstan"),
         flash_retries=3,
+        flash_retry_delay_seconds=0,
         flash_timeout_seconds=60,
         verify_timeout_seconds=30,
         avrdude_path="avrdude",
@@ -53,6 +54,14 @@ def _completed(returncode: int = 0, stderr: str = "") -> subprocess.CompletedPro
 @pytest.fixture(autouse=True)
 def _avrdude_on_path(mocker):
     mocker.patch("software.arduino_updates.flasher.shutil.which", return_value="/usr/bin/avrdude")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_sleep(mocker):
+    # flash_retry_delay_seconds=0 in _config() already makes this a no-op
+    # in practice, but patching time.sleep too means any test that
+    # overrides the delay still can't actually slow the suite down.
+    return mocker.patch("software.arduino_updates.flasher.time.sleep")
 
 
 def test_flash_succeeds_on_first_attempt(mocker, tmp_path) -> None:
@@ -82,6 +91,24 @@ def test_flash_retries_then_succeeds(mocker, tmp_path) -> None:
     assert result.success is True
     assert result.attempts == 3
     assert run.call_count == 3
+
+
+def test_flash_paces_retries_with_configured_delay(mocker, tmp_path) -> None:
+    """A failed/interrupted write can leave the board needing a moment to
+    recover - retrying instantly doesn't give it that. No sleep after
+    the final attempt: nothing left to wait for once it's over."""
+    sleep = mocker.patch("software.arduino_updates.flasher.time.sleep")
+    mocker.patch(
+        "software.arduino_updates.flasher.subprocess.run",
+        side_effect=[_completed(1, "sync error"), _completed(1, "sync error"), _completed(0)],
+    )
+
+    AVRDudeFlasher().flash(
+        "/dev/ttyACM0", _firmware(tmp_path), _config(flash_retry_delay_seconds=3)
+    )
+
+    assert sleep.call_count == 2  # between attempts 1->2 and 2->3, not after the last
+    sleep.assert_called_with(3)
 
 
 def test_flash_exhausts_retries_and_raises_flash_error(mocker, tmp_path) -> None:

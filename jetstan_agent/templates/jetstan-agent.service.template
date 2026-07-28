@@ -7,7 +7,14 @@ StartLimitBurst={start_limit_burst}
 
 [Service]
 Type=notify
-NotifyAccess=main
+# "all", not the default "main": ExecStart= is now supervisor.py, which
+# launches the real agent as a *child* subprocess (see supervisor.py's
+# docstring for why - recovering from a bad release that breaks at
+# import time). systemd only listens for the readiness/watchdog signal
+# from the directly-spawned PID unless told otherwise; with the default
+# "main", the child's notification would be silently dropped and
+# WatchdogSec would treat a perfectly healthy agent as hung.
+NotifyAccess=all
 User={user}
 Group={group}
 SupplementaryGroups=dialout

@@ -1,4 +1,5 @@
 include jetstan_agent/templates/*.template
 include jetstan_agent/templates/*.example
+include jetstan_agent/templates/supervisor.py
 include software/arduino_updates/sample_firmware/README.md
 include software/arduino_updates/sample_firmware/motor_test/*.ino

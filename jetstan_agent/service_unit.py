@@ -11,7 +11,12 @@ _TEMPLATE_NAME = "jetstan-agent.service.template"
 DEFAULT_RESTART_SEC = 5
 DEFAULT_WATCHDOG_SEC = 60
 DEFAULT_START_LIMIT_INTERVAL_SEC = 120
-DEFAULT_START_LIMIT_BURST = 5
+# Comfortably above supervisor.py's own ATTEMPT_THRESHOLD (3): if a bad
+# release fails near-instantly (e.g. an import error), systemd must not
+# exhaust its own restart budget before the supervisor's rollback logic
+# gets to run 3 times. 8 x RestartSec=5 = 40s minimum, safely inside the
+# 120s window either way.
+DEFAULT_START_LIMIT_BURST = 8
 
 
 @dataclass(frozen=True)

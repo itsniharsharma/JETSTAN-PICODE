@@ -10,7 +10,9 @@ committed to source control.
 from __future__ import annotations
 
 import os
+import uuid
 from dataclasses import dataclass
+from pathlib import Path
 
 from dotenv import load_dotenv
 
@@ -24,7 +26,8 @@ DEFAULT_PORT = 8883  # HiveMQ Cloud TLS port
 DEFAULT_KEEPALIVE_SECONDS = 60
 DEFAULT_TOPIC_UPDATE = "jetstan/demo/update"
 DEFAULT_LOG_LEVEL = "INFO"
-DEFAULT_CLIENT_ID = "jetstan-agent"
+DEFAULT_UPDATE_MAX_ATTEMPTS = 6
+DEFAULT_UPDATE_RETRY_DELAY_SECONDS = 20
 
 _ENV_HOST = "MQTT_HOST"
 _ENV_PORT = "MQTT_PORT"
@@ -33,10 +36,33 @@ _ENV_PASSWORD = "MQTT_PASSWORD"
 _ENV_CLIENT_ID = "JETSTAN_MQTT_CLIENT_ID"
 _ENV_TOPIC_UPDATE = "MQTT_TOPIC"
 _ENV_LOG_LEVEL = "JETSTAN_LOG_LEVEL"
+_ENV_UPDATE_MAX_ATTEMPTS = "JETSTAN_UPDATE_MAX_ATTEMPTS"
+_ENV_UPDATE_RETRY_DELAY_SECONDS = "JETSTAN_UPDATE_RETRY_DELAY_SECONDS"
 
 
 class ConfigError(RuntimeError):
     """Raised when required configuration is missing or invalid."""
+
+
+def _default_client_id() -> str:
+    """A per-machine-unique default client ID.
+
+    Deliberately not a fixed string: two devices sharing one MQTT
+    client_id is a real, already-hit failure mode - the broker
+    disconnects whichever connected first the instant the second one
+    connects (same behavior ``scripts/jetstan_deploy.py``'s one-shot
+    publish had to work around). ``/etc/machine-id`` is systemd's own
+    stable, unique-per-install identifier, present on every real
+    deployment target; ``uuid.getnode()`` (MAC-address-derived) is a
+    reasonable fallback for non-systemd dev environments where it's
+    absent.
+    """
+    try:
+        machine_id = Path("/etc/machine-id").read_text().strip()
+    except OSError:
+        machine_id = ""
+    suffix = machine_id[:12] if machine_id else f"{uuid.getnode():012x}"
+    return f"jetstan-{suffix}"
 
 
 @dataclass(frozen=True)
@@ -82,7 +108,7 @@ class MQTTConfig:
             port=int(os.environ.get(_ENV_PORT, DEFAULT_PORT)),
             username=username,
             password=password,
-            client_id=os.environ.get(_ENV_CLIENT_ID, DEFAULT_CLIENT_ID),
+            client_id=os.environ.get(_ENV_CLIENT_ID) or _default_client_id(),
             keepalive_seconds=DEFAULT_KEEPALIVE_SECONDS,
             topic_update=os.environ.get(_ENV_TOPIC_UPDATE, DEFAULT_TOPIC_UPDATE),
         )
@@ -91,3 +117,20 @@ class MQTTConfig:
 def get_log_level() -> str:
     """Return the configured log level name (e.g. ``"INFO"``, ``"DEBUG"``)."""
     return os.environ.get(_ENV_LOG_LEVEL, DEFAULT_LOG_LEVEL).upper()
+
+
+def get_update_max_attempts() -> int:
+    """Max pip-upgrade attempts per OTA push (see ``updater.apply_update``).
+
+    Configurable rather than fixed: the default was tuned against this
+    project's own home-network testing, not a moving vehicle's cellular
+    connectivity, which sees longer and more frequent partitions.
+    """
+    return int(os.environ.get(_ENV_UPDATE_MAX_ATTEMPTS, DEFAULT_UPDATE_MAX_ATTEMPTS))
+
+
+def get_update_retry_delay_seconds() -> int:
+    """Delay between pip-upgrade retry attempts, in seconds."""
+    return int(
+        os.environ.get(_ENV_UPDATE_RETRY_DELAY_SECONDS, DEFAULT_UPDATE_RETRY_DELAY_SECONDS)
+    )

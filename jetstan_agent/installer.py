@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Callable
 
 from jetstan_agent import system_checks
+from jetstan_agent._atomic_write import atomic_write
 from jetstan_agent.config import DEFAULT_PORT, DEFAULT_TOPIC_UPDATE
 from jetstan_agent.logger import configure_logging
 from jetstan_agent.service_unit import ServiceUnitConfig, render_unit_file
@@ -40,6 +41,11 @@ SERVICE_GROUP = "jetstan"
 DIALOUT_GROUP = "dialout"
 OPT_DIR = Path("/opt/jetstan")
 VENV_DIR = OPT_DIR / "venv"
+# Deliberately a sibling of VENV_DIR, not inside it: `pip install --upgrade
+# jetstan-agent` only ever touches files under VENV_DIR's site-packages,
+# so this location survives every upgrade untouched - see supervisor.py's
+# own docstring for why that matters.
+SUPERVISOR_PATH = OPT_DIR / "supervisor.py"
 ETC_DIR = Path("/etc/jetstan")
 ENV_FILE = ETC_DIR / "agent.env"
 UNIT_PATH = Path("/etc/systemd/system/jetstan-agent.service")
@@ -171,6 +177,7 @@ def main(argv: list[str] | None = None) -> int:
         _ensure_dialout_group_membership()
         _ensure_venv(rollback)
         _install_package_into_venv()
+        _write_supervisor(rollback)
         _ensure_config_dir(rollback)
         _ensure_env_file(rollback, args)
         _write_unit_file(rollback)
@@ -304,6 +311,25 @@ def _install_package_into_venv() -> None:
     )
 
 
+def _write_supervisor(rollback: _RollbackStack) -> None:
+    """Copy the packaged supervisor script out to a location the venv's
+    own upgrades never touch (see SUPERVISOR_PATH's comment).
+
+    Always rewritten (like the unit file, unlike agent.env): this is
+    infrastructure this project owns, not user configuration, so a
+    reinstall should always sync it to whatever this installed version
+    ships - an old copy left behind after an installer bugfix would
+    defeat the point of shipping the fix at all.
+    """
+    supervisor_existed = SUPERVISOR_PATH.exists()
+    content = files("jetstan_agent.templates").joinpath("supervisor.py").read_text()
+    atomic_write(SUPERVISOR_PATH, content)
+    os.chmod(SUPERVISOR_PATH, 0o755)
+
+    if not supervisor_existed:
+        rollback.push(f"remove {SUPERVISOR_PATH}", lambda: SUPERVISOR_PATH.unlink(missing_ok=True))
+
+
 def _ensure_config_dir(rollback: _RollbackStack) -> None:
     if ETC_DIR.exists():
         return
@@ -325,7 +351,7 @@ def _ensure_env_file(rollback: _RollbackStack, args: argparse.Namespace) -> None
     else:
         content = files("jetstan_agent.templates").joinpath("agent.env.example").read_text()
 
-    _atomic_write(ENV_FILE, content)
+    atomic_write(ENV_FILE, content)
     os.chmod(ENV_FILE, 0o600)
     shutil.chown(ENV_FILE, user=SERVICE_USER, group=SERVICE_GROUP)
     rollback.push(f"remove {ENV_FILE}", lambda: ENV_FILE.unlink(missing_ok=True))
@@ -343,23 +369,17 @@ def _render_env_file(args: argparse.Namespace) -> str:
 
 def _write_unit_file(rollback: _RollbackStack) -> None:
     config = ServiceUnitConfig(
-        exec_start=f"{_venv_python()} -m jetstan_agent run",
+        exec_start=f"{_venv_python()} {SUPERVISOR_PATH}",
         user=SERVICE_USER,
         group=SERVICE_GROUP,
         environment_file=str(ENV_FILE),
         venv_dir=str(VENV_DIR),
     )
     unit_existed = UNIT_PATH.exists()
-    _atomic_write(UNIT_PATH, render_unit_file(config))
+    atomic_write(UNIT_PATH, render_unit_file(config))
 
     if not unit_existed:
         rollback.push(f"remove {UNIT_PATH}", lambda: UNIT_PATH.unlink(missing_ok=True))
-
-
-def _atomic_write(path: Path, content: str) -> None:
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    tmp_path.write_text(content)
-    os.replace(tmp_path, path)
 
 
 def _daemon_reload() -> None:

@@ -27,7 +27,7 @@ def test_render_includes_restart_policy() -> None:
     assert "RestartSec=5" in unit
     assert "WatchdogSec=60" in unit
     assert "StartLimitIntervalSec=120" in unit
-    assert "StartLimitBurst=5" in unit
+    assert "StartLimitBurst=8" in unit
 
 
 def test_render_includes_hardening_directives() -> None:
@@ -43,6 +43,15 @@ def test_render_includes_hardening_directives() -> None:
         "AmbientCapabilities=",
     ):
         assert directive in unit
+
+
+def test_render_allows_notify_from_child_process() -> None:
+    """ExecStart= is supervisor.py, which runs the real agent as a child
+    subprocess - the default NotifyAccess=main would silently drop the
+    child's readiness/watchdog signal, making a perfectly healthy agent
+    look hung to systemd."""
+    unit = render_unit_file(_CONFIG)
+    assert "NotifyAccess=all" in unit
 
 
 def test_render_grants_serial_device_access_for_arduino_flashing() -> None:

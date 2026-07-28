@@ -29,6 +29,7 @@ _ENV_BAUD = "ARDUINO_BAUD"
 _ENV_FIRMWARE_PATH = "ARDUINO_FIRMWARE_PATH"
 _ENV_STATE_DIR = "ARDUINO_STATE_DIR"
 _ENV_FLASH_RETRIES = "ARDUINO_FLASH_RETRIES"
+_ENV_FLASH_RETRY_DELAY_SECONDS = "ARDUINO_FLASH_RETRY_DELAY_SECONDS"
 _ENV_FLASH_TIMEOUT_SECONDS = "ARDUINO_FLASH_TIMEOUT_SECONDS"
 _ENV_VERIFY_TIMEOUT_SECONDS = "ARDUINO_VERIFY_TIMEOUT_SECONDS"
 _ENV_AVRDUDE_PATH = "ARDUINO_AVRDUDE_PATH"
@@ -44,6 +45,10 @@ DEFAULT_PORT = "auto"
 DEFAULT_BAUD = 115200
 DEFAULT_STATE_DIR = "/var/lib/jetstan"
 DEFAULT_FLASH_RETRIES = 3
+# A failed/interrupted write can leave an AVR bootloader needing a moment
+# to recover before it'll respond correctly again - retrying instantly
+# in a tight loop doesn't give it that. See flasher.py's retry loop.
+DEFAULT_FLASH_RETRY_DELAY_SECONDS = 3
 DEFAULT_FLASH_TIMEOUT_SECONDS = 60
 DEFAULT_VERIFY_TIMEOUT_SECONDS = 30
 DEFAULT_AVRDUDE_PATH = "avrdude"
@@ -117,6 +122,7 @@ class ArduinoConfig:
     firmware_path: Path
     state_dir: Path
     flash_retries: int
+    flash_retry_delay_seconds: int
     flash_timeout_seconds: int
     verify_timeout_seconds: int
     avrdude_path: str
@@ -151,6 +157,9 @@ class ArduinoConfig:
             firmware_path=Path(os.environ.get(_ENV_FIRMWARE_PATH, str(default_firmware_path))),
             state_dir=state_dir,
             flash_retries=int(os.environ.get(_ENV_FLASH_RETRIES, DEFAULT_FLASH_RETRIES)),
+            flash_retry_delay_seconds=int(
+                os.environ.get(_ENV_FLASH_RETRY_DELAY_SECONDS, DEFAULT_FLASH_RETRY_DELAY_SECONDS)
+            ),
             flash_timeout_seconds=int(
                 os.environ.get(_ENV_FLASH_TIMEOUT_SECONDS, DEFAULT_FLASH_TIMEOUT_SECONDS)
             ),

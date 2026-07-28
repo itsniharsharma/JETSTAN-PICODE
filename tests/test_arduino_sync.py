@@ -21,6 +21,7 @@ def _config(tmp_path, **overrides) -> ArduinoConfig:
         firmware_path=tmp_path / "firmware.hex",
         state_dir=tmp_path / "state",
         flash_retries=3,
+        flash_retry_delay_seconds=0,
         flash_timeout_seconds=60,
         verify_timeout_seconds=30,
         avrdude_path="avrdude",

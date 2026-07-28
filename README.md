@@ -21,7 +21,9 @@ jetstan_agent/
     mqtt.py           TLS connection, subscribe, publish, auto-reconnect.
     agent.py          Wires MQTT to message routing; keeps the process alive.
     message_router.py Parses JSON commands and dispatches by "type".
-    updater.py         Self-upgrade via pip + restart-to-apply.
+    updater.py         Self-upgrade via pip + restart-to-apply; records the
+                        rollback marker a bad release would need.
+    _atomic_write.py    Shared write-then-rename helper (installer.py, updater.py).
     sd_notify.py       Minimal systemd readiness/watchdog notifications.
     logger.py          Central logging configuration.
     system_checks.py   Read-only root/systemd/distro checks for the installer.
@@ -29,7 +31,9 @@ jetstan_agent/
     service_cli.py     systemctl/journalctl wrappers.
     installer.py        `jetstan-agent-install` entrypoint.
     uninstaller.py      `jetstan-agent-uninstall` entrypoint.
-    templates/          Packaged systemd unit + default agent.env.
+    templates/          Packaged systemd unit, default agent.env, and
+                        supervisor.py (see below - what ExecStart= actually
+                        invokes, and why it isn't cli.py directly).
 tests/
     (one test module per file above)
 ```
@@ -48,16 +52,35 @@ tests/
   `"type"`. Unknown types and invalid JSON are logged and swallowed, never
   raised — a single bad message can't crash the agent.
 - **`updater.py`** — the actual OTA logic: `pip install --upgrade
-  jetstan-agent==<version>`, then a deliberate process exit so systemd's
-  `Restart=always` relaunches into the newly installed code. No custom
-  download/signing pipeline — PyPI already does atomic package installs.
+  jetstan-agent==<version>` (with `--no-deps` and exact-pinned
+  dependencies - an OTA push only ever touches this package's own code),
+  then a deliberate process exit so systemd's `Restart=always` relaunches
+  into the newly installed code. Also records what to fall back to if the
+  new version turns out to be bad (`_write_pending_update_marker`) and
+  clears that record once the new version proves itself alive
+  (`mark_update_healthy`, called from `mqtt.py` on first successful
+  connect) — see `templates/supervisor.py` for the other half of this.
+- **`_atomic_write.py`** — the write-then-rename helper `installer.py`
+  and `updater.py` both use, extracted once instead of duplicated (a
+  crash mid-write can never leave a corrupt file behind).
 - **`agent.py`** — the composition root. It owns the MQTT client and
   hands incoming payloads to `message_router`.
 - **`logger.py`** — configures the root logger once, at startup.
-- **`cli.py`** — `run` is the in-process foreground agent (what systemd's
-  `ExecStart=` invokes); `status`/`start`/`stop`/`restart`/`logs` are a
-  separate concern — they operate on the *systemd service* itself via
-  `service_cli.py`, so "start" never means two different things.
+- **`cli.py`** — `run` is the in-process foreground agent; `status`/
+  `start`/`stop`/`restart`/`logs` are a separate concern — they operate
+  on the *systemd service* itself via `service_cli.py`, so "start" never
+  means two different things. Not what `ExecStart=` invokes directly —
+  see `templates/supervisor.py`.
+- **`templates/supervisor.py`** — a small, deliberately standalone file
+  `installer.py` copies to `/opt/jetstan/supervisor.py`, a location
+  `pip install --upgrade jetstan-agent` never touches. `ExecStart=`
+  invokes *this*, which launches the real agent as a child process; if
+  the same version fails 3 times running, it rolls back to the last
+  version that proved itself healthy instead of retrying forever. Has to
+  live outside the upgraded package: if it were a normal `jetstan_agent`
+  submodule, a release that breaks at import time would take the
+  recovery logic down with it. See [INSTALL.md](INSTALL.md#reliability-details)
+  for the full mechanism.
 - **`installer.py` / `uninstaller.py` / `service_unit.py` /
   `system_checks.py`** — turn `pip install jetstan-agent` into a managed,
   hardened systemd service. See [INSTALL.md](INSTALL.md) for the full
@@ -68,15 +91,29 @@ tests/
 
 All configuration is via environment variables (read by `config.py`).
 
-| Variable                      | Required | Default                  |
-|--------------------------------|----------|---------------------------|
-| `MQTT_HOST`                    | Yes      | —                          |
-| `MQTT_USERNAME`                 | Yes      | —                          |
-| `MQTT_PASSWORD`                 | Yes      | —                          |
-| `MQTT_PORT`                     | No       | `8883`                     |
-| `MQTT_TOPIC`                    | No       | `jetstan/demo/update`      |
-| `JETSTAN_MQTT_CLIENT_ID`       | No       | `jetstan-agent`            |
-| `JETSTAN_LOG_LEVEL`            | No       | `INFO`                     |
+| Variable                        | Required | Default                              |
+|----------------------------------|----------|----------------------------------------|
+| `MQTT_HOST`                      | Yes      | —                                        |
+| `MQTT_USERNAME`                   | Yes      | —                                        |
+| `MQTT_PASSWORD`                   | Yes      | —                                        |
+| `MQTT_PORT`                       | No       | `8883`                                   |
+| `MQTT_TOPIC`                      | No       | `jetstan/demo/update`                    |
+| `JETSTAN_MQTT_CLIENT_ID`         | No       | derived from `/etc/machine-id` (unique per device - see below) |
+| `JETSTAN_LOG_LEVEL`              | No       | `INFO`                                   |
+| `JETSTAN_UPDATE_MAX_ATTEMPTS`    | No       | `6`                                       |
+| `JETSTAN_UPDATE_RETRY_DELAY_SECONDS` | No   | `20`                                      |
+
+`JETSTAN_MQTT_CLIENT_ID`'s default is per-machine-unique, not a fixed
+string — two devices sharing one client ID is a real failure mode (the
+broker disconnects whichever connection is older), not a hypothetical;
+see [INSTALL.md](INSTALL.md#reliability-details). Only set this
+explicitly if you need a specific, human-meaningful ID.
+
+`JETSTAN_UPDATE_MAX_ATTEMPTS`/`_RETRY_DELAY_SECONDS` tune how hard the
+agent retries a `pip install --upgrade` before giving up (e.g. while
+PyPI's index is still propagating a fresh release) — the defaults were
+tuned against home-network testing, not a moving vehicle's cellular
+connectivity, so fleet deployments on cellular may want to widen this.
 
 In production (systemd on the vehicle, CI, etc.) set these as real
 environment variables — e.g. a systemd unit's `EnvironmentFile=` —
@@ -158,6 +195,7 @@ Opt-in and off by default. Add to `/etc/jetstan/agent.env` (or the local
 | `ARDUINO_COMPILE_TIMEOUT_SECONDS`      | No       | `60`                                           |
 | `ARDUINO_STATE_DIR`                    | No       | `/var/lib/jetstan`                             |
 | `ARDUINO_FLASH_RETRIES`                | No       | `3`                                            |
+| `ARDUINO_FLASH_RETRY_DELAY_SECONDS`    | No       | `3`                                            |
 | `ARDUINO_FLASH_TIMEOUT_SECONDS`        | No       | `60`                                           |
 
 Set `ARDUINO_AUTO_COMPILE=false` to fall back to the old workflow (manually
@@ -208,7 +246,7 @@ this repo's one-file-one-concern style:
 - **`__init__.py`** — `check_and_flash()` (raises on failure) and
   `sync_firmware_safe()` (never raises).
 - **`sample_firmware/motor_test/`** — a minimal sketch (drives a motor
-  driver's RPWM/LPWM pins at ~15% duty cycle from boot, nothing else)
+  driver's RPWM/LPWM pins at ~85% duty cycle from boot, nothing else)
   for validating the compile -> flash -> verify pipeline end-to-end
   without needing real application firmware yet.
 
