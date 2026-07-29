@@ -246,7 +246,7 @@ this repo's one-file-one-concern style:
 - **`__init__.py`** — `check_and_flash()` (raises on failure) and
   `sync_firmware_safe()` (never raises).
 - **`sample_firmware/motor_test/`** — a minimal sketch (drives a motor
-  driver's RPWM/LPWM pins at ~85% duty cycle from boot, nothing else)
+  driver's RPWM/LPWM pins at ~20% duty cycle from boot, nothing else)
   for validating the compile -> flash -> verify pipeline end-to-end
   without needing real application firmware yet.
 
