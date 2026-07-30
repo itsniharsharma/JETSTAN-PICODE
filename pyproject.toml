@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jetstan-agent"
-version = "0.2.6"
+version = "0.2.11"
 description = "Production-grade OTA agent for Linux-based vehicles — MQTT communication backbone."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -36,12 +36,23 @@ dependencies = [
     "python-dotenv==1.2.2",
     "fastapi==0.140.7",
     "uvicorn==0.51.0",
+    # software/soc/ - battery SOC inference (ONNX Runtime + the numpy
+    # arrays it runs on). Pinned here for a *fresh* jetstan-agent-install
+    # to pick up - but --no-deps above means an already-provisioned
+    # device's normal OTA update never re-reads this list, so
+    # software/soc/model.py also self-installs these two on first
+    # import if they're missing (see its docstring). Keep both copies'
+    # version numbers in sync when bumping either.
+    "numpy==2.5.1",
+    "onnxruntime==1.28.0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
     "pytest-mock>=3.14.0",
+    # FastAPI's TestClient (used by tests/test_soc_api.py) wraps httpx.
+    "httpx>=0.28.0",
 ]
 deploy = [
     "build>=1.0.0",
@@ -66,6 +77,8 @@ include = ["jetstan_agent*", "software*"]
     "sample_firmware/README.md",
     "sample_firmware/motor_test/*.ino",
 ]
+"software.soc" = ["*.onnx", "*.html"]
+"software.test" = ["*.service", "README.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

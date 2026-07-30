@@ -284,6 +284,11 @@
           <div class="label" style="justify-content:flex-end">ODO</div>
           <div class="value"><span id="odo">--</span><span class="unit">km</span></div>
         </div>
+        <div class="metric" title="From software/soc/ - the trained ONNX model, not the Coulomb-counting Battery figure above">
+          <div class="label" style="justify-content:flex-end">SOC</div>
+          <div class="value"><span id="ai-soc">--</span><span class="unit">%</span></div>
+          <div class="status" id="ai-soc-status" style="text-align:right;margin-top:2px"></div>
+        </div>
       </div>
     </div>
 
@@ -406,6 +411,26 @@
     }
   }, POLL_INTERVAL_MS);
 
+  // AI SOC: same-origin now that software/soc/'s router is mounted into
+  // this app (see software/test/server.py) - a separate, independently
+  // updating tile, not merged into the poll() above, since it comes from
+  // a genuinely different backend call (/soc, not /telemetry).
+  async function pollAiSoc() {
+    const statusEl = document.getElementById("ai-soc-status");
+    try {
+      const response = await fetch("/soc");
+      const data = await response.json();
+      if (!data || Object.keys(data).length === 0) {
+        setText("ai-soc-status", "awaiting data");
+        return;
+      }
+      safeUpdate(() => setText("ai-soc", data.soc.toFixed(1)));
+      safeUpdate(() => setText("ai-soc-status", data.latency_ms.toFixed(1) + "ms"));
+    } catch (err) {
+      setText("ai-soc-status", "unreachable");
+    }
+  }
+
   // Motor speed slider: local input events update the number instantly;
   // only "change" (drag released / arrow-key committed) actually POSTs -
   // sending a request per pixel of drag would flood the state file this
@@ -466,6 +491,8 @@
   poll();
   setInterval(poll, POLL_INTERVAL_MS);
   initMotorSpeed();
+  pollAiSoc();
+  setInterval(pollAiSoc, POLL_INTERVAL_MS);
 </script>
 </body>
 </html>

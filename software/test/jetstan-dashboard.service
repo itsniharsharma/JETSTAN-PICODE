@@ -1,0 +1,83 @@
+[Unit]
+Description=Jetstan EV Telemetry Dashboard (software/test/server.py)
+Documentation=https://github.com/PICODE-Labs/JETSTAN-PICODE
+# Not a hard dependency: the dashboard is diagnostic/demo tooling (see
+# TECHNICAL.md Sec 3.4), never part of the OTA agent itself. Wants= just
+# means "start together if possible" - jetstan-agent.service's own
+# health is never gated on this unit, and vice versa.
+After=network.target jetstan-agent.service
+Wants=jetstan-agent.service
+# PartOf= is what actually solves the problem this unit exists for:
+# every OTA update ends in systemd relaunching jetstan-agent.service
+# (see updater.py's trigger_restart()) - that relaunch is a real
+# stop/start transition from systemd's point of view, and PartOf=
+# propagates exactly that, so this process (and the stale HTML/routes
+# it's been holding in memory since it last started) restarts on the
+# same schedule, automatically, every time.
+PartOf=jetstan-agent.service
+
+[Service]
+Type=simple
+User=jetstan
+Group=jetstan
+ExecStart=/opt/jetstan/venv/bin/python -m uvicorn software.test.server:app --host 0.0.0.0 --port 8000
+Restart=always
+RestartSec=5
+WorkingDirectory=/opt/jetstan/venv
+# jetstan.no-create-home account: pip's default cache path resolves
+# under $HOME, which doesn't exist for this account (see compiler.py's
+# docstring - the exact same issue, already solved there for
+# arduino-cli, the same way). Point it at a directory this account
+# actually owns instead of degrading to "cache disabled" every install.
+Environment=HOME=/var/lib/jetstan
+# Deployment-level SOC calibration - deliberately NOT software/soc/'s
+# own defaults (those stay identity/unverified - see its README.md).
+# xgboost_soc.onnx only has learned tree splits in roughly a [-5,+5]
+# window per feature; these mean/std values are derived from this
+# simulator's own documented voltage/current/temp ranges
+# (software/gen_sample/simulator.py) so its natural fluctuation lands
+# inside that window instead of on a flat boundary leaf. Confirmed via
+# a 30-sample sweep to produce real, varying (not flat) output. This is
+# a reasoned placeholder for a working demo while real sensors are down
+# - NOT a verified calibration against true SOC. Replace with real
+# training-set statistics the moment they're available.
+Environment=SOC_FEATURE_MEANS=360,50,30,22000,0,0,360,50
+Environment=SOC_FEATURE_STDS=20,50,7.5,19000,2,5,20,50
+Environment=SOC_OUTPUT_SCALE=100
+Environment=SOC_OUTPUT_OFFSET=0
+
+# --- Hardening: same directives as jetstan-agent.service.template
+# (see TECHNICAL.md Sec 6.1 for the full rationale on each one) - this
+# is the one process on the Pi actually reachable from the public
+# internet via ngrok, so it deserves the sandboxing at least as much as
+# the agent itself does, not less.
+NoNewPrivileges=true
+ProtectSystem=strict
+# The one carve-out from the line above - same reason
+# jetstan-agent.service.template has it: software/soc/model.py
+# self-installs numpy/onnxruntime into this venv on first run if an
+# already-provisioned device doesn't have them yet (see its docstring),
+# and that pip install needs to actually be able to write here.
+ReadWritePaths=/opt/jetstan/venv
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+# Same shared state directory jetstan-agent.service uses (telemetry.json,
+# motor_command.json - see software/sensors/) - StateDirectory= grants
+# read+write to /var/lib/jetstan without weakening ProtectSystem=strict
+# anywhere else. Both units run as the same User=jetstan, so there's no
+# ownership mismatch between them (the exact problem that bit a manually-
+# started, differently-owned dashboard process before).
+StateDirectory=jetstan
+
+[Install]
+WantedBy=multi-user.target

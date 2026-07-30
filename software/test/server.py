@@ -33,6 +33,10 @@ from software.sensors.motor_control import (
     write_speed_command,
 )
 from software.sensors.telemetry_store import read_latest_telemetry
+from software.soc.api import router as soc_router
+from software.soc.exceptions import SOCError
+from software.soc.model import ONNXModel
+from software.soc.service import get_service
 
 SAMPLE_INTERVAL_SECONDS = 1.0
 FRONTEND_PATH = Path(__file__).resolve().parent.parent / "frontend" / "index.html"
@@ -46,6 +50,12 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# software/soc/ is otherwise fully standalone (its own app, its own port -
+# see software/soc/api.py and README.md) - mounting its router here is the
+# one explicitly-designed extension point, so the SOC prediction shows up
+# on the same page/port/ngrok tunnel as everything else instead of a
+# second, separately-tunneled service.
+app.include_router(soc_router)
 
 # Read once at startup, not per-request: it's a static asset, and a running
 # process should always serve exactly what it loaded at startup - the same
@@ -56,6 +66,14 @@ app.state.simulator = SensorSimulator()
 app.state.battery_state = BatteryState()
 app.state.latest_reading = None
 app.state.lock = threading.Lock()
+
+# Load the SOC model once, here at startup - never per-prediction. This
+# process has no lifespan hook of its own (unlike software/soc/api.py
+# when run standalone), so this is the equivalent eager-load point.
+try:
+    ONNXModel.instance()
+except SOCError:
+    logger.exception("SOC model failed to preload at startup.")
 
 
 def _generate_forever(app: FastAPI) -> None:
@@ -73,7 +91,22 @@ def _generate_forever(app: FastAPI) -> None:
                 app.state.latest_reading = reading
         except Exception:  # noqa: BLE001 - keep the loop alive regardless
             logger.exception("Telemetry generation failed; retrying next tick.")
+        else:
+            _update_soc_prediction(sample)
         time.sleep(SAMPLE_INTERVAL_SECONDS)
+
+
+def _update_soc_prediction(sample: SensorSample) -> None:
+    """Feed the same tick's voltage/current/temperature into the SOC
+    service, so GET /soc updates in lockstep with GET /telemetry -
+    a separate try/except from the block above: a SOC failure (e.g. the
+    model didn't load) must not stop the main dashboard's own telemetry
+    from updating, and vice versa.
+    """
+    try:
+        get_service().estimate_soc(sample.pack_voltage_v, sample.pack_current_a, sample.pack_temp_c)
+    except SOCError:
+        logger.exception("SOC prediction failed; retrying next tick.")
 
 
 def _overlay_real_readings(sample: SensorSample) -> SensorSample:
