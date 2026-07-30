@@ -243,7 +243,7 @@ deliberately.
    ├─ twine_upload()               — real PyPI credentials, twine's own
    │                                  prompt/env-var resolution, untouched
    │                                  by this script
-   ├─ wait_for_propagation()       — default 90s; PyPI's index needs a
+   ├─ wait_for_propagation()       — default 45s; PyPI's index needs a
    │                                  moment before every edge node serves
    │                                  the new version (a real, repeatedly-
    │                                  hit failure mode during this

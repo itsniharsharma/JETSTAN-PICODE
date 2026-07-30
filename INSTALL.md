@@ -120,7 +120,7 @@ python scripts/jetstan_deploy.py
 It: reads the version from `pyproject.toml` → refuses to proceed if that
 version is already published → runs the test suite → rebuilds `dist/`
 from a clean slate → uploads to PyPI via `twine` (your credentials, your
-prompt, same as running twine by hand) → waits (default 90s, see
+prompt, same as running twine by hand) → waits (default 45s, see
 `--wait-seconds`) for PyPI's index to actually propagate → publishes
 `{"type": "ota.available", "version": "..."}` to your configured MQTT
 topic, using the same `MQTTConfig.from_env()` the agent itself uses (so

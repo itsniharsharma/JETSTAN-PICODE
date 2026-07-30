@@ -1,10 +1,20 @@
 # Sample firmware: `motor_test`
 
-Validation-only sketch for the OTA -> Raspberry Pi -> Arduino flashing
-pipeline (see `software/arduino_updates/`). It drives a motor driver's
-`RPWM`/`LPWM` pins (5 and 6) at a fixed ~20% duty cycle from boot, with no
-serial commands and no telemetry — if the motor is turning slowly and
-steadily after a deploy, the pipeline worked end-to-end.
+Sketch for the OTA -> Raspberry Pi -> Arduino flashing pipeline (see
+`software/arduino_updates/`). It drives a motor driver's `RPWM`/`LPWM`
+pins (5 and 6) at a duty cycle remotely adjustable from the dashboard
+(20% at boot, until the first command arrives), and reports the
+vehicle's real pack voltage and pack temperature over serial once a
+second — see the wiring and protocol notes in `motor_test.ino`'s own
+header comment. `software/sensors/serial_telemetry.py` reads that
+serial output (and forwards speed commands back) on the Pi side;
+`software/deployment/pipeline.py` starts it automatically once flashing
+has settled.
+
+Temperature reads are CRC-8 validated against the DS18B20's own
+scratchpad checksum — a bad read (most commonly: no pull-up resistor on
+the data line) is rejected and the last good value is kept, rather than
+reporting a plausible-looking wrong number.
 
 ## Normal workflow: you don't compile this by hand
 

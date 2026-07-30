@@ -15,15 +15,24 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
 
-from software.gen_sample.simulator import SensorSimulator
+from software.arduino_updates.config import ArduinoConfig
+from software.gen_sample.simulator import SensorSample, SensorSimulator
 from software.logic.calculations import BatteryState, process_sample
+from software.sensors.motor_control import (
+    MAX_SPEED_PERCENT,
+    MIN_SPEED_PERCENT,
+    read_pending_command,
+    write_speed_command,
+)
+from software.sensors.telemetry_store import read_latest_telemetry
 
 SAMPLE_INTERVAL_SECONDS = 1.0
 FRONTEND_PATH = Path(__file__).resolve().parent.parent / "frontend" / "index.html"
@@ -58,12 +67,28 @@ def _generate_forever(app: FastAPI) -> None:
     while True:
         try:
             sample = app.state.simulator.sample()
+            sample = _overlay_real_readings(sample)
             reading = process_sample(sample, app.state.battery_state, SAMPLE_INTERVAL_SECONDS)
             with app.state.lock:
                 app.state.latest_reading = reading
         except Exception:  # noqa: BLE001 - keep the loop alive regardless
             logger.exception("Telemetry generation failed; retrying next tick.")
         time.sleep(SAMPLE_INTERVAL_SECONDS)
+
+
+def _overlay_real_readings(sample: SensorSample) -> SensorSample:
+    """Replace simulated voltage/temperature with the real Arduino reading,
+    if one's been published recently to the shared state directory.
+
+    Falls back to the simulator's own values otherwise (no Arduino
+    connected, telemetry not enabled, or this dashboard simply running
+    on a dev machine with no hardware at all) - current/speed stay
+    simulated either way, this project's own choice for now.
+    """
+    real = read_latest_telemetry(ArduinoConfig.from_env().state_dir)
+    if real is None:
+        return sample
+    return replace(sample, pack_voltage_v=real.pack_voltage_v, pack_temp_c=real.pack_temp_c)
 
 
 threading.Thread(target=_generate_forever, args=(app,), daemon=True).start()
@@ -79,3 +104,51 @@ def get_telemetry(request: Request) -> dict:
 @app.get("/", response_class=HTMLResponse)
 def get_dashboard() -> str:
     return _DASHBOARD_HTML
+
+
+class MotorSpeedRequest(BaseModel):
+    speed_percent: int = Field(..., ge=MIN_SPEED_PERCENT, le=MAX_SPEED_PERCENT)
+
+
+@app.post("/motor/speed")
+def set_motor_speed(request: MotorSpeedRequest) -> dict:
+    """Record a desired motor speed for the agent's serial telemetry
+    thread to forward to the Arduino - see
+    ``software/sensors/motor_control.py`` for why this goes through a
+    shared file instead of talking to the serial port directly (this
+    process doesn't own it; ``jetstan_agent`` does).
+    """
+    try:
+        command = write_speed_command(ArduinoConfig.from_env().state_dir, request.speed_percent)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except OSError as exc:
+        # Most likely cause: this process isn't running as (or in the
+        # group of) the state directory's owner. jetstan-agent.service
+        # runs as the unprivileged `jetstan` account, and systemd's
+        # StateDirectory= makes /var/lib/jetstan writable by that account
+        # specifically - a dashboard started manually as a different user
+        # (e.g. `pi`) can fail to write here even though the request
+        # itself was perfectly valid. Surfaced explicitly rather than
+        # left as an opaque 500 with no clue what actually happened.
+        logger.error("Failed to write motor command: %s", exc)
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                f"Could not write the command file ({exc}). This usually means "
+                "this dashboard process doesn't have write access to the Arduino "
+                "state directory - check it's running as (or in the group of) "
+                "the account that owns it."
+            ),
+        ) from exc
+    return {"speed_percent": command.speed_percent, "timestamp": command.timestamp}
+
+
+@app.get("/motor/speed")
+def get_motor_speed() -> dict:
+    """The last speed commanded from this (or any) dashboard session -
+    lets a freshly loaded page sync its slider instead of guessing."""
+    command = read_pending_command(ArduinoConfig.from_env().state_dir)
+    if command is None:
+        return {"speed_percent": None}
+    return {"speed_percent": command.speed_percent, "timestamp": command.timestamp}

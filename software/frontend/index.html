@@ -140,6 +140,23 @@
   .gauge .speed-unit { color: var(--muted); font-size: 13px; margin-top: 2px; font-weight: 600; }
   .center .range-block { width: 160px; text-align: center; }
 
+  .speed-control { width: 200px; text-align: center; }
+  .speed-control input[type="range"] {
+    width: 100%;
+    accent-color: var(--accent);
+    margin: 10px 0 2px;
+  }
+  .speed-control .slider-value {
+    font-size: 20px;
+    font-weight: 800;
+  }
+  .speed-control .slider-value .unit {
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 500;
+    margin-left: 2px;
+  }
+
   /* --- bottom nav --- */
   .navbar {
     display: flex;
@@ -220,6 +237,10 @@
           <div class="label">Temp</div>
           <div class="value"><span id="pack-temp">--</span><span class="unit">&deg;C</span></div>
         </div>
+        <div class="metric">
+          <div class="label">Voltage</div>
+          <div class="value"><span id="pack-voltage">--</span><span class="unit">V</span></div>
+        </div>
       </div>
 
       <div class="col center">
@@ -240,6 +261,12 @@
           <div class="label" style="justify-content:center">Range</div>
           <div class="value"><span id="range">--</span><span class="unit">km</span></div>
           <div class="bar"><div class="bar-fill" id="range-bar" style="width:0%"></div></div>
+        </div>
+        <div class="speed-control metric">
+          <div class="label" style="justify-content:center">Motor Speed</div>
+          <input type="range" id="motor-speed-slider" min="0" max="100" value="20">
+          <div class="slider-value"><span id="motor-speed-value">20</span><span class="unit">%</span></div>
+          <div class="status" id="motor-speed-status" style="margin-top:4px"></div>
         </div>
       </div>
 
@@ -342,6 +369,7 @@
         document.getElementById("soh-bar").style.width = data.soh_percent + "%";
       });
       safeUpdate(() => setText("pack-temp", data.pack_temp_c.toFixed(0)));
+      safeUpdate(() => setText("pack-voltage", data.pack_voltage_v.toFixed(1)));
       safeUpdate(() => {
         setText("speed", data.speed_kph.toFixed(0));
         const speedFraction = Math.min(1, data.speed_kph / MAX_SPEED_KPH);
@@ -378,11 +406,66 @@
     }
   }, POLL_INTERVAL_MS);
 
+  // Motor speed slider: local input events update the number instantly;
+  // only "change" (drag released / arrow-key committed) actually POSTs -
+  // sending a request per pixel of drag would flood the state file this
+  // hands off to the agent through (see software/sensors/motor_control.py).
+  async function initMotorSpeed() {
+    const slider = document.getElementById("motor-speed-slider");
+    const valueLabel = document.getElementById("motor-speed-value");
+
+    try {
+      const response = await fetch("/motor/speed");
+      const data = await response.json();
+      if (data.speed_percent !== null && data.speed_percent !== undefined) {
+        slider.value = data.speed_percent;
+        valueLabel.textContent = data.speed_percent;
+      }
+    } catch (err) {
+      // no prior command yet (or server unreachable) - keep the default
+    }
+
+    slider.addEventListener("input", () => {
+      valueLabel.textContent = slider.value;
+    });
+
+    const statusLabel = document.getElementById("motor-speed-status");
+    let statusResetTimer = null;
+
+    function showMotorStatus(text, isError) {
+      statusLabel.textContent = text;
+      statusLabel.className = isError ? "status stale" : "status live";
+      clearTimeout(statusResetTimer);
+      statusResetTimer = setTimeout(() => {
+        statusLabel.textContent = "";
+      }, 4000);
+    }
+
+    slider.addEventListener("change", async () => {
+      try {
+        const response = await fetch("/motor/speed", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ speed_percent: Number(slider.value) }),
+        });
+        if (!response.ok) {
+          const body = await response.json().catch(() => ({}));
+          showMotorStatus(body.detail || `command failed (${response.status})`, true);
+          return;
+        }
+        showMotorStatus("sent", false);
+      } catch (err) {
+        showMotorStatus("connection error", true);
+      }
+    });
+  }
+
   buildGaugeTicks();
   updateClock();
   setInterval(updateClock, 1000);
   poll();
   setInterval(poll, POLL_INTERVAL_MS);
+  initMotorSpeed();
 </script>
 </body>
 </html>

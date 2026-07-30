@@ -27,7 +27,7 @@ What it does, in order, and why:
    responsibility (``TWINE_USERNAME``/``TWINE_PASSWORD`` env vars,
    ``~/.pypirc``, or its normal interactive prompt) - this script never
    reads, stores, or touches them.
-6. Waits (default 90s) before telling any Pi to look for the new
+6. Waits (default 45s) before telling any Pi to look for the new
    version - PyPI's index takes a short while to propagate after a
    fresh upload, and every "pip says it doesn't exist yet" failure this
    project has hit by hand was exactly this race.
@@ -61,7 +61,7 @@ DIST_DIR = REPO_ROOT / "dist"
 BUILD_DIR = REPO_ROOT / "build"
 EGG_INFO_DIR = REPO_ROOT / "jetstan_agent.egg-info"
 PACKAGE_NAME = "jetstan-agent"
-DEFAULT_WAIT_SECONDS = 90
+DEFAULT_WAIT_SECONDS = 45
 _PYPI_VERSION_URL = "https://pypi.org/pypi/{package}/{version}/json"
 
 
