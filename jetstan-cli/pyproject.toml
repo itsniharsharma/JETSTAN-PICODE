@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jetstan-cli"
+version = "0.1.1"
+description = "Engineer-facing CLI for Jetstan fleet operations. Standalone PyPI package (own console script: `jetstan`) that talks to the Control Plane over HTTP - never to PostgreSQL or MQTT directly. Also home to jetstan_deploy.py, the working release tool (relocated here from scripts/), which remains independent of the `jetstan` command surface."
+readme = "README.md"
+requires-python = ">=3.11"
+keywords = ["ota", "cli", "automotive", "fleet"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Environment :: Console",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: System :: Networking",
+]
+dependencies = [
+    # Exact pins, not ranges - matches every other package in this repo
+    # (see jetstan-agent/pyproject.toml's dependencies comment for the
+    # rationale): reproducible installs, deliberate bumps only.
+    #
+    # `jetstan` command surface:
+    "typer==0.27.1",
+    "httpx==0.28.1",
+    "python-dotenv==1.2.2",
+    # jetstan_deploy.py's publish_ota_message() - reuses the same MQTT
+    # publish call jetstan_agent itself makes, same pin. Independent of
+    # the `jetstan` command surface above (see jetstan_deploy.py).
+    "paho-mqtt==2.1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-mock>=3.14.0",
+]
+# jetstan_deploy.py's build/upload steps - subprocess-invoked (python -m
+# build / -m twine), not imported, but need to be installed in the same
+# environment. Mirrors the root pyproject.toml's identical `deploy` extra.
+deploy = [
+    "build>=1.0.0",
+    "twine>=5.0.0",
+]
+
+[project.urls]
+Repository = "https://github.com/PICODE-Labs/JETSTAN-PICODE"
+
+[project.scripts]
+jetstan = "jetstan_cli.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["jetstan_cli*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

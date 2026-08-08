@@ -1,0 +1,66 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jetstan-agent"
+version = "0.2.13"
+description = "Production-grade OTA agent for Linux-based vehicles — MQTT communication backbone."
+readme = "INSTALL.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+    { name = "Nihar Sharma" },
+]
+keywords = ["ota", "mqtt", "embedded", "automotive", "raspberry-pi"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: System :: Networking",
+]
+dependencies = [
+    # Exact pins, not ranges: apply_update() passes --no-deps precisely so
+    # dependencies never change on an OTA push regardless (see
+    # updater.py's _run_pip_upgrade docstring) - these pins are what make
+    # `jetstan-agent-install`/a from-scratch `pip install` reproduce the
+    # exact combination that's actually been tested, instead of silently
+    # picking up whatever the latest compatible release happens to be on
+    # install day. Bumping any of these is a deliberate part of a normal
+    # release: change the pin, let the release tool's test gate cover it,
+    # same as any other code change.
+    #
+    # Only jetstan_agent's own real imports - see mqtt.py/config.py.
+    # fastapi/uvicorn/numpy/onnxruntime belong to software/soc, not this
+    # package (see jetstan_agent/cli.py's optional `software.deployment`
+    # hook and this project's own architecture notes on why jetstan-agent
+    # and software are packaged independently).
+    "paho-mqtt==2.1.0",
+    "python-dotenv==1.2.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-mock>=3.14.0",
+]
+
+[project.scripts]
+jetstan-agent = "jetstan_agent.cli:main"
+jetstan-agent-install = "jetstan_agent.installer:main"
+jetstan-agent-uninstall = "jetstan_agent.uninstaller:main"
+
+[project.urls]
+Repository = "https://github.com/PICODE-Labs/JETSTAN-PICODE"
+
+[tool.setuptools.packages.find]
+include = ["jetstan_agent*"]
+
+[tool.setuptools.package-data]
+"jetstan_agent.templates" = ["*.template", "*.example", "supervisor.py"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

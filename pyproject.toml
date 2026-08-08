@@ -1,84 +1,26 @@
-[build-system]
-requires = ["setuptools>=68.0"]
-build-backend = "setuptools.build_meta"
-
-[project]
-name = "jetstan-agent"
-version = "0.2.11"
-description = "Production-grade OTA agent for Linux-based vehicles — MQTT communication backbone."
-readme = "README.md"
-license = { file = "LICENSE" }
-requires-python = ">=3.11"
-authors = [
-    { name = "Nihar Sharma" },
-]
-keywords = ["ota", "mqtt", "embedded", "automotive", "raspberry-pi"]
-classifiers = [
-    "Development Status :: 3 - Alpha",
-    "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
-    "Operating System :: POSIX :: Linux",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "Topic :: System :: Networking",
-]
-dependencies = [
-    # Exact pins, not ranges: apply_update() passes --no-deps precisely so
-    # dependencies never change on an OTA push regardless (see
-    # updater.py's _run_pip_upgrade docstring) - these pins are what make
-    # `jetstan-agent-install`/a from-scratch `pip install` reproduce the
-    # exact combination that's actually been tested, instead of silently
-    # picking up whatever the latest compatible release happens to be on
-    # install day. Bumping any of these is a deliberate part of a normal
-    # release: change the pin, let scripts/jetstan_deploy.py's test gate
-    # cover it, same as any other code change.
-    "paho-mqtt==2.1.0",
-    "python-dotenv==1.2.2",
-    "fastapi==0.140.7",
-    "uvicorn==0.51.0",
-    # software/soc/ - battery SOC inference (ONNX Runtime + the numpy
-    # arrays it runs on). Pinned here for a *fresh* jetstan-agent-install
-    # to pick up - but --no-deps above means an already-provisioned
-    # device's normal OTA update never re-reads this list, so
-    # software/soc/model.py also self-installs these two on first
-    # import if they're missing (see its docstring). Keep both copies'
-    # version numbers in sync when bumping either.
-    "numpy==2.5.1",
-    "onnxruntime==1.28.0",
-]
-
-[project.optional-dependencies]
-dev = [
-    "pytest>=8.0.0",
-    "pytest-mock>=3.14.0",
-    # FastAPI's TestClient (used by tests/test_soc_api.py) wraps httpx.
-    "httpx>=0.28.0",
-]
-deploy = [
-    "build>=1.0.0",
-    "twine>=5.0.0",
-]
-
-[project.scripts]
-jetstan-agent = "jetstan_agent.cli:main"
-jetstan-agent-install = "jetstan_agent.installer:main"
-jetstan-agent-uninstall = "jetstan_agent.uninstaller:main"
-
-[project.urls]
-Repository = "https://github.com/PICODE-Labs/JETSTAN-PICODE"
-
-[tool.setuptools.packages.find]
-include = ["jetstan_agent*", "software*"]
-
-[tool.setuptools.package-data]
-"jetstan_agent.templates" = ["*.template", "*.example", "supervisor.py"]
-"software.frontend" = ["*.html"]
-"software.arduino_updates" = [
-    "sample_firmware/README.md",
-    "sample_firmware/motor_test/*.ino",
-]
-"software.soc" = ["*.onnx", "*.html"]
-"software.test" = ["*.service", "README.md"]
-
+# Repository-level tooling configuration only.
+#
+# This file is deliberately NOT a Python project: it has no [project]
+# table and no [build-system], so `pip install .` from the repo root
+# fails outright, on purpose - there must be exactly one packaging
+# source of truth per distribution, and this is not one of them (see
+# jetstan-agent/pyproject.toml and jetstan-cli/pyproject.toml, each
+# fully self-contained and independently buildable).
+#
+# The one thing this file is genuinely useful for: running all three
+# packages' test suites in a single `pytest` invocation from the repo
+# root, which the rest of `[tool.pytest.ini_options]` below exists for.
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["jetstan-agent/tests", "software/tests", "jetstan-cli/tests"]
+# Three independent packages each have their own bare "tests/" directory
+# (no __init__.py - matches every package's own isolated-run convention).
+# Running them together from one root collection means pytest's default
+# rootdir-relative import needs a *globally* unique module name per test
+# file; "tests" (or "test_cli.py", present in both jetstan-agent/tests/
+# and jetstan-cli/tests/) is not unique across three sibling packages.
+# importlib mode imports each test file by its own file path instead,
+# so identical basenames in different directories never collide - the
+# correct fix here, not adding __init__.py files (tried: that only
+# turns the collision into a different one, since "tests" as a bare
+# package name is then ambiguous across all three locations too).
+addopts = "--import-mode=importlib"

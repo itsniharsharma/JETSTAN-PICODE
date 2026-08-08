@@ -59,7 +59,7 @@ walks through this mechanism in full.
 | | Developer machine | Raspberry Pi (fleet device) |
 |---|---|---|
 | Role | Builds, tests, and publishes releases | Runs the agent, self-updates, drives hardware |
-| Key tool | `scripts/jetstan_deploy.py` | systemd service `jetstan-agent` |
+| Key tool | `jetstan-cli`'s `jetstan_deploy.py` | systemd service `jetstan-agent` |
 | Network | Talks to PyPI + the MQTT broker | Talks to PyPI + the MQTT broker |
 | Trust level | Fully trusted (has PyPI credentials) | Untrusted by design (runs unprivileged, sandboxed) |
 
@@ -144,7 +144,7 @@ A third, unpublished piece:
 
 | Package | Ships to the Pi? | Purpose |
 |---|---|---|
-| `scripts/jetstan_deploy.py` | No — dev-machine only | The release tool. Deliberately outside `[tool.setuptools.packages.find]`, so it's physically impossible for it to end up on a vehicle. |
+| `jetstan-cli`'s `jetstan_deploy.py` | No — dev-machine only | The release tool. Lives in the never-published `jetstan-cli` package - the root `pyproject.toml`'s `[tool.setuptools.packages.find]` (what actually builds the Pi-bound wheel) only ever pulls from `jetstan-agent/` and `software/`, so this is physically impossible to end up on a vehicle either way. |
 
 ---
 
@@ -209,7 +209,7 @@ idea the word "Arduino" exists anywhere in the system.
 | `handlers.py` | Extension point for custom MQTT commands, auto-merged into `message_router.py`. Ships one example (`example.ping`). |
 | `gen_sample/`, `logic/`, `frontend/`, `test/server.py` | A self-contained demo: a simulated EV telemetry dashboard (FastAPI + a browser UI) used earlier in this project's life to validate the MQTT/OTA plumbing end-to-end. **Not part of the OTA or Arduino pipeline** — it's a separate, optional HTTP service you start by hand (`uvicorn software.test.server:app`), unrelated to `jetstan-agent.service`. Included here for completeness, not because a CTO review needs to trust it the same way.
 
-### 3.5 `scripts/jetstan_deploy.py` — the release tool
+### 3.5 `jetstan-cli`'s `jetstan_deploy.py` — the release tool
 
 Runs on the developer's machine only. See §4.1 for its exact sequence.
 Never runs unattended by design — it performs a real, public PyPI upload
@@ -226,7 +226,7 @@ deliberately.
 ```
 1. Edit code (Python and/or the Arduino .ino source)
 2. Bump [project].version in pyproject.toml
-3. Run: python scripts/jetstan_deploy.py
+3. Run: python -m jetstan_cli.jetstan_deploy
    │
    ├─ read_version()               — from pyproject.toml
    ├─ version_already_published()  — hard-fail early if this exact version
@@ -465,7 +465,7 @@ pytest                     # run the full test suite (267 tests)
 ```bash
 # edit code
 # bump version in pyproject.toml
-python scripts/jetstan_deploy.py
+python -m jetstan_cli.jetstan_deploy
 ```
 One command. Test gate, build, publish, and OTA trigger all happen in
 that one step, with an explicit confirmation before anything
@@ -678,7 +678,7 @@ Notable test files, mapped to what they actually prove:
 | `test_arduino_compiler.py` | Source-fingerprint-based skip logic, exact (not globbed) output-file matching, the `$HOME`/`$XDG_*` environment pinning. |
 | `test_jetstan_deploy.py` | The release tool's own safety checks — refuses to re-publish an already-live version, aborts before publishing on a test failure, never reaches the MQTT publish step if the PyPI upload itself failed. |
 
-Run the full suite: `pytest -q` (or `python scripts/jetstan_deploy.py
+Run the full suite: `pytest -q` (or `python -m jetstan_cli.jetstan_deploy
 --dry-run`, which runs it as part of the same gate a real release goes
 through).
 
@@ -698,7 +698,7 @@ scope decision, discussed and confirmed rather than defaulted into:
 - **No canary or staged rollout.** Every device on the topic receives
   every push simultaneously — there is no mechanism to target a subset
   of the fleet or gate a release behind a smaller test cohort first.
-- **No CI/CD pipeline.** Releases run from `scripts/jetstan_deploy.py`
+- **No CI/CD pipeline.** Releases run from `jetstan-cli`'s `jetstan_deploy.py`
   on a developer's own machine; there is no GitHub Actions (or
   equivalent) enforcement that this is the *only* way a release reaches
   PyPI.
@@ -752,7 +752,7 @@ scripts/
 
 tests/                          267 tests, one module per file above
 
-INSTALL.md                      Operational install/deploy guide
+jetstan-agent/INSTALL.md        Operational install/deploy guide
 README.md                       Project overview + module-by-module rationale
 TECHNICAL.md                    This document
 ```

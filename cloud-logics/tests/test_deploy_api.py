@@ -1,0 +1,186 @@
+"""Tests for cloud_logics.api.deploy - the HTTP transport layer.
+
+The whole ``DeploymentEngine`` is swapped out via FastAPI's
+``dependency_overrides`` rather than mocking psycopg/paho-mqtt/urllib
+individually - this is the concrete proof that ``_build_engine`` is the
+only seam the HTTP layer needs to replace to test everything above it
+in isolation.
+
+v1 scope: one endpoint, ``POST /deploy``, returns success/failure -
+nothing to list or show (see deployment_engine/domain.py's own
+docstring on why there is no deployment id or history).
+"""
+
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+
+from cloud_logics.deployment_engine.domain import DeploymentResult
+from cloud_logics.deployment_engine.errors import (
+    NoFiltersProvidedError,
+    NoMatchingDevicesError,
+    ReleaseNotFoundError,
+)
+
+
+@pytest.fixture(autouse=True)
+def _required_env(monkeypatch):
+    monkeypatch.setenv("POSTGRES_HOST", "localhost")
+    monkeypatch.setenv("POSTGRES_USER", "test")
+    monkeypatch.setenv("POSTGRES_PASSWORD", "test")
+    monkeypatch.setenv("POSTGRES_DB", "test")
+
+
+class _FakeEngine:
+    """A minimal stand-in swapped in via dependency_overrides."""
+
+    def __init__(self, *, result=None, error=None):
+        self._result = result
+        self._error = error
+        self.calls: list[dict] = []
+
+    async def deploy(self, *, release_version, filters):
+        self.calls.append({"release_version": release_version, "filters": filters})
+        if self._error is not None:
+            raise self._error
+        return self._result
+
+
+def _override(fake_engine):
+    from cloud_logics.api import deploy as deploy_module
+    from cloud_logics.main import app
+
+    app.dependency_overrides[deploy_module._build_engine] = lambda: fake_engine
+    return app
+
+
+@pytest.fixture()
+def client():
+    fake_engine = _FakeEngine(
+        result=DeploymentResult(release_version="2.5.0", matched_device_count=3, published=True)
+    )
+    app = _override(fake_engine)
+
+    with TestClient(app) as test_client:
+        yield test_client, fake_engine
+
+    app.dependency_overrides.clear()
+
+
+def test_deploy_returns_200_with_the_outcome(client) -> None:
+    test_client, _ = client
+
+    response = test_client.post("/deploy", json={"release": "2.5.0", "batch": "QA"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body == {"release": "2.5.0", "matched_device_count": 3, "published": True}
+
+
+def test_deploy_response_has_no_id_or_history_fields(client) -> None:
+    """Explicit proof the audit-trail fields are gone, not just unused."""
+    test_client, _ = client
+
+    body = test_client.post("/deploy", json={"release": "2.5.0", "batch": "QA"}).json()
+
+    for removed_field in ("id", "created_by", "created_at", "status", "mqtt_publish_status"):
+        assert removed_field not in body
+
+
+def test_deploy_passes_all_filters_through(client) -> None:
+    test_client, fake_engine = client
+
+    test_client.post(
+        "/deploy",
+        json={
+            "release": "2.5.0",
+            "batch": "QA",
+            "division": "PB",
+            "subdivision": "PB-LDH",
+            "model": "Activa-E",
+            "mfg_after": "2026-08-01T00:00:00Z",
+        },
+    )
+
+    filters = fake_engine.calls[0]["filters"]
+    assert filters.batch == "QA"
+    assert filters.division == "PB"
+    assert filters.subdivision == "PB-LDH"
+    assert filters.model == "Activa-E"
+
+
+def test_deploy_reports_publish_failure_as_a_200_with_published_false(client) -> None:
+    test_client, fake_engine = client
+    fake_engine._result = DeploymentResult(
+        release_version="2.5.0", matched_device_count=3, published=False
+    )
+
+    response = test_client.post("/deploy", json={"release": "2.5.0", "batch": "QA"})
+
+    assert response.status_code == 200
+    assert response.json()["published"] is False
+
+
+def test_deploy_returns_404_when_release_not_found() -> None:
+    fake_engine = _FakeEngine(error=ReleaseNotFoundError("Release '9.9.9' is not published."))
+    app = _override(fake_engine)
+    try:
+        with TestClient(app) as test_client:
+            response = test_client.post("/deploy", json={"release": "9.9.9", "batch": "QA"})
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 404
+
+
+def test_deploy_returns_422_when_no_filters_given() -> None:
+    fake_engine = _FakeEngine(error=NoFiltersProvidedError("At least one filter is required."))
+    app = _override(fake_engine)
+    try:
+        with TestClient(app) as test_client:
+            response = test_client.post("/deploy", json={"release": "2.5.0"})
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 422
+
+
+def test_deploy_returns_404_when_no_devices_match() -> None:
+    fake_engine = _FakeEngine(error=NoMatchingDevicesError("No devices match the given filters."))
+    app = _override(fake_engine)
+    try:
+        with TestClient(app) as test_client:
+            response = test_client.post("/deploy", json={"release": "2.5.0", "batch": "QA"})
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 404
+
+
+def test_deploy_returns_503_when_mqtt_not_configured(monkeypatch) -> None:
+    """_build_engine's real (non-overridden) implementation - proves the
+    fail-fast-on-missing-MQTT-config path without touching any other
+    endpoint's ability to start."""
+    monkeypatch.delenv("MQTT_HOST", raising=False)
+    monkeypatch.delenv("MQTT_USERNAME", raising=False)
+    monkeypatch.delenv("MQTT_PASSWORD", raising=False)
+    from cloud_logics.main import app
+
+    with TestClient(app) as test_client:
+        response = test_client.post("/deploy", json={"release": "2.5.0", "batch": "QA"})
+
+    assert response.status_code == 503
+    assert "unavailable" in response.json()["detail"]
+
+
+def test_no_list_or_show_endpoints_exist() -> None:
+    """Explicit proof the deployment-list/show API surface is gone."""
+    from cloud_logics.main import app
+
+    with TestClient(app) as test_client:
+        list_response = test_client.get("/deploy")
+        show_response = test_client.get("/deploy/1")
+
+    assert list_response.status_code == 405  # GET not allowed on the POST-only action route
+    assert show_response.status_code == 404  # no such route at all

@@ -1,0 +1,52 @@
+# Render Blueprint for cloud-logics (the Jetstan Control Plane).
+#
+# Optional convenience: importing this file via Render's "New Blueprint
+# Instance" flow pre-fills the same settings documented in the repo's
+# deployment notes, so they don't have to be re-typed by hand. Manual
+# dashboard configuration (Root Directory / Build / Start / Health Check
+# Path, entered directly on a Web Service) works identically without
+# this file - it changes nothing about how cloud_logics itself runs.
+#
+# Secrets (sync: false) are never stored here; Render prompts for them
+# once at first deploy and keeps them in its own env var store.
+services:
+  - type: web
+    name: jetstan-cloud-logics
+    runtime: python
+    rootDir: cloud-logics
+    buildCommand: pip install .
+    startCommand: uvicorn cloud_logics.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      # Pins the interpreter Render provisions to match local dev
+      # (pyproject.toml requires >=3.11) - without this Render falls
+      # back to its own default, which can silently drift over time.
+      - key: PYTHON_VERSION
+        value: "3.13.1"
+      - key: POSTGRES_HOST
+        sync: false
+      - key: POSTGRES_PORT
+        value: "5432"
+      - key: POSTGRES_USER
+        sync: false
+      - key: POSTGRES_PASSWORD
+        sync: false
+      - key: POSTGRES_DB
+        sync: false
+      - key: POSTGRES_SSLMODE
+        value: require
+      - key: CLOUD_LOGICS_LOG_LEVEL
+        value: INFO
+      # Only required for POST /deploy (deployment_engine's MQTT publish
+      # step) - every other route, including both health checks, works
+      # without these being set. Omit them if /deploy isn't needed yet.
+      - key: MQTT_HOST
+        sync: false
+      - key: MQTT_PORT
+        value: "8883"
+      - key: MQTT_USERNAME
+        sync: false
+      - key: MQTT_PASSWORD
+        sync: false
+      - key: MQTT_TOPIC
+        value: jetstan/demo/update

@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cloud-logics"
+version = "0.0.0"
+description = "Jetstan Control Plane - internal orchestration backend, not customer-facing. Not published to PyPI. The CLI and Agent are its only clients (see TECHNICAL.md). Phase 2.1: health checks, PostgreSQL connectivity, and device provisioning (deployment groups + hardware-fingerprint-based device identity)."
+requires-python = ">=3.11"
+classifiers = ["Private :: Do Not Upload"]
+dependencies = [
+    # Exact pins, not ranges - matches every other package in this repo
+    # (see jetstan-agent/pyproject.toml's dependencies comment for the
+    # rationale): reproducible installs, deliberate bumps only.
+    "fastapi==0.140.7",
+    "uvicorn==0.51.0",
+    "python-dotenv==1.2.2",
+    # psycopg3, not psycopg2/an ORM: this phase needs a connection pool
+    # and nothing else (no tables, no queries beyond a health-check
+    # SELECT 1 - see db/connection.py). [binary] avoids requiring a
+    # local libpq/build toolchain on a developer machine or Lambda.
+    "psycopg[binary]==3.3.4",
+    "psycopg-pool==3.3.1",
+    # deployment_engine/adapters/mqtt_deployment_publisher.py's one-shot
+    # publish - same pin as jetstan-agent and jetstan-cli use for the
+    # same library, for the same reason (see their own pyproject.toml
+    # comments): reproducible installs, deliberate bumps only.
+    "paho-mqtt==2.1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-mock>=3.14.0",
+    # `async def test_...` functions (provisioning's repository/service
+    # layer is all-async) - asyncio_mode="auto" below means no
+    # per-test @pytest.mark.asyncio boilerplate is needed.
+    "pytest-asyncio>=0.24.0",
+    # FastAPI's TestClient (used by tests/test_health.py) wraps httpx.
+    "httpx>=0.28.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["cloud_logics*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

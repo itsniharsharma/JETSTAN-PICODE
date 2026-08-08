@@ -6,7 +6,7 @@ automotive Linux hardware without major changes.
 
 It connects securely to HiveMQ Cloud, subscribes to the update topic,
 routes incoming commands, and — for `ota.available` — upgrades itself
-via `pip` and restarts. See **[INSTALL.md](INSTALL.md)** for running it
+via `pip` and restarts. See **[INSTALL.md](jetstan-agent/INSTALL.md)** for running it
 as a real systemd service (boot-start, crash/hang recovery, the OTA
 update loop).
 
@@ -79,11 +79,11 @@ tests/
   version that proved itself healthy instead of retrying forever. Has to
   live outside the upgraded package: if it were a normal `jetstan_agent`
   submodule, a release that breaks at import time would take the
-  recovery logic down with it. See [INSTALL.md](INSTALL.md#reliability-details)
+  recovery logic down with it. See [INSTALL.md](jetstan-agent/INSTALL.md#reliability-details)
   for the full mechanism.
 - **`installer.py` / `uninstaller.py` / `service_unit.py` /
   `system_checks.py`** — turn `pip install jetstan-agent` into a managed,
-  hardened systemd service. See [INSTALL.md](INSTALL.md) for the full
+  hardened systemd service. See [INSTALL.md](jetstan-agent/INSTALL.md) for the full
   flow and design rationale.
 - **`__main__.py`** — enables `python -m jetstan_agent` (defaults to `run`).
 
@@ -106,7 +106,7 @@ All configuration is via environment variables (read by `config.py`).
 `JETSTAN_MQTT_CLIENT_ID`'s default is per-machine-unique, not a fixed
 string — two devices sharing one client ID is a real failure mode (the
 broker disconnects whichever connection is older), not a hypothetical;
-see [INSTALL.md](INSTALL.md#reliability-details). Only set this
+see [INSTALL.md](jetstan-agent/INSTALL.md#reliability-details). Only set this
 explicitly if you need a specific, human-meaningful ID.
 
 `JETSTAN_UPDATE_MAX_ATTEMPTS`/`_RETRY_DELAY_SECONDS` tune how hard the
@@ -121,19 +121,19 @@ never hardcode them in a file that gets committed.
 
 ### Local development: `.env` file
 
-For local development, `config.py` automatically loads a `.env` file
-from the project root (via `python-dotenv`) before reading any
+For local development, `config.py` automatically loads
+`jetstan-agent/.env` (via `python-dotenv`) before reading any
 configuration — no manual `export` needed, and no code changes.
 
 ```bash
-cp .env.example .env
-# then edit .env and fill in MQTT_HOST / MQTT_USERNAME / MQTT_PASSWORD
+cp jetstan-agent/.env.example jetstan-agent/.env
+# then edit jetstan-agent/.env and fill in MQTT_HOST / MQTT_USERNAME / MQTT_PASSWORD
 ```
 
-`.env` is git-ignored, so credentials never get committed. If a real
-environment variable is already set, it takes precedence over `.env` —
-so this has no effect on production deployments where `.env` won't
-even exist.
+`jetstan-agent/.env` is git-ignored, so credentials never get
+committed. If a real environment variable is already set, it takes
+precedence over `.env` — so this has no effect on production
+deployments where `.env` won't even exist.
 
 ## Arduino firmware updates
 
@@ -169,7 +169,7 @@ This is the important split to understand:
   anyone who can publish to the topic gets root-equivalent code execution
   on the Pi, which defeats the entire point of running the agent as an
   unprivileged, capability-stripped systemd service. See
-  [INSTALL.md](INSTALL.md) for the exact one-time commands.
+  [INSTALL.md](jetstan-agent/INSTALL.md) for the exact one-time commands.
 - **Every push, fully automatic**: with those tools already present, the
   already-unprivileged agent can compile and flash on its own — no new
   privilege needed, just running tools that already exist against paths
@@ -179,7 +179,7 @@ This is the important split to understand:
 ### Configuration
 
 Opt-in and off by default. Add to `/etc/jetstan/agent.env` (or the local
-`.env` for development):
+`software/.env` for development):
 
 | Variable                             | Required | Default                                    |
 |----------------------------------------|----------|-----------------------------------------------|
@@ -233,7 +233,7 @@ this repo's one-file-one-concern style:
   `--config-file` explicitly rather than letting `arduino-cli` fall back
   to `$HOME/.arduino15` — the `jetstan` service account has no home
   directory, so that default resolution fails outright. See
-  `ArduinoConfig`'s docstring and [INSTALL.md](INSTALL.md#arduino-firmware-updates-optional).
+  `ArduinoConfig`'s docstring and [INSTALL.md](jetstan-agent/INSTALL.md#arduino-firmware-updates-optional).
 - **`firmware.py`** — content-fingerprints the compiled `.hex` and
   persists the last-flashed fingerprint (atomic write, same pattern as
   `installer.py`).

@@ -1,0 +1,62 @@
+"""Tests for cloud_logics.deployment_engine.adapters.mqtt_deployment_publisher.
+
+``paho.mqtt.publish.single`` is mocked at the module boundary - no real
+broker connection happens in this suite.
+"""
+
+from __future__ import annotations
+
+import json
+
+from cloud_logics.config.settings import MQTTConfig
+from cloud_logics.deployment_engine.adapters.mqtt_deployment_publisher import MqttDeploymentPublisher
+
+_CONFIG = MQTTConfig(
+    host="broker.example.com", port=8883, username="u", password="p", topic="jetstan/demo/update"
+)
+
+
+async def test_publishes_the_same_ota_available_message_the_agent_already_handles(mocker) -> None:
+    """Reuse, not redesign: the payload must be byte-for-byte the shape
+    jetstan_agent/message_router.py's _handle_ota_available already
+    parses, and the shape jetstan_deploy.py already publishes today."""
+    publish_single = mocker.patch(
+        "cloud_logics.deployment_engine.adapters.mqtt_deployment_publisher.mqtt_publish.single"
+    )
+
+    result = await MqttDeploymentPublisher(_CONFIG).publish(release_version="2.5.0")
+
+    assert result is True
+    publish_single.assert_called_once()
+    call = publish_single.call_args
+    assert call.args[0] == "jetstan/demo/update"
+    assert json.loads(call.kwargs["payload"]) == {"type": "ota.available", "version": "2.5.0"}
+    assert call.kwargs["hostname"] == "broker.example.com"
+    assert call.kwargs["auth"] == {"username": "u", "password": "p"}
+
+
+async def test_returns_false_without_raising_when_publish_fails(mocker) -> None:
+    """A publish failure must become a plain False the engine can report
+    as DeploymentResult.published, never an exception it has to
+    interpret (see ports.py's DeploymentPublisherPort docstring)."""
+    mocker.patch(
+        "cloud_logics.deployment_engine.adapters.mqtt_deployment_publisher.mqtt_publish.single",
+        side_effect=ConnectionRefusedError("broker unreachable"),
+    )
+
+    result = await MqttDeploymentPublisher(_CONFIG).publish(release_version="2.5.0")
+
+    assert result is False
+
+
+async def test_does_not_reuse_a_fixed_client_id(mocker) -> None:
+    """A fixed client_id would disconnect a long-running connection using
+    the same one the instant this one-shot publish connects - same
+    reasoning jetstan_deploy.py's own publish_ota_message() documents."""
+    publish_single = mocker.patch(
+        "cloud_logics.deployment_engine.adapters.mqtt_deployment_publisher.mqtt_publish.single"
+    )
+
+    await MqttDeploymentPublisher(_CONFIG).publish(release_version="2.5.0")
+
+    assert "client_id" not in publish_single.call_args.kwargs
