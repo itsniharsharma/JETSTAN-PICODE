@@ -54,7 +54,10 @@ def test_missing_firmware_file_is_a_no_op(tmp_path, caplog) -> None:
     assert "No Arduino firmware found" in caplog.text
 
 
-def test_unchanged_firmware_skips_flash(tmp_path, mocker) -> None:
+def test_unchanged_firmware_skips_flash_only_after_board_confirms_it(tmp_path, mocker) -> None:
+    """A persisted 'already flashed' fingerprint is only trustworthy if
+    the real board still agrees - the board could have been swapped or
+    reflashed out-of-band since. This must re-verify, not skip blindly."""
     config = _config(tmp_path)
     config.firmware_path.write_bytes(b"content")
 
@@ -63,12 +66,70 @@ def test_unchanged_firmware_skips_flash(tmp_path, mocker) -> None:
     fingerprint = Firmware.load(config.firmware_path).fingerprint
     FirmwareStateStore(config.state_dir).write(fingerprint)
 
-    resolve_port = mocker.patch("software.arduino_updates.resolve_port")
+    resolve_port = mocker.patch(
+        "software.arduino_updates.resolve_port", return_value="/dev/ttyACM0"
+    )
+    flasher = mocker.Mock()
+    flasher.verify.return_value = True
+    mocker.patch("software.arduino_updates.get_flasher", return_value=flasher)
 
     result = check_and_flash(config)
 
     assert result.attempted is False
-    resolve_port.assert_not_called()
+    assert result.flashed is False
+    assert "verified" in result.detail
+    resolve_port.assert_called_once()
+    flasher.verify.assert_called_once()
+    flasher.flash.assert_not_called()
+
+
+def test_unchanged_fingerprint_still_reflashes_if_the_board_disagrees(tmp_path, mocker) -> None:
+    """The regression this guards against: persisted state saying
+    'already flashed' must never be trusted over the board's actual,
+    current contents - a mismatch must trigger a real re-flash, not a
+    false 'up to date'."""
+    config = _config(tmp_path)
+    config.firmware_path.write_bytes(b"content")
+
+    from software.arduino_updates.firmware import Firmware, FirmwareStateStore
+
+    fingerprint = Firmware.load(config.firmware_path).fingerprint
+    FirmwareStateStore(config.state_dir).write(fingerprint)
+
+    mocker.patch("software.arduino_updates.resolve_port", return_value="/dev/ttyACM0")
+    flasher = mocker.Mock()
+    # First call: the pre-flight check - board disagrees with persisted
+    # state. Second call: post-flash verification, after the real
+    # re-flash this disagreement triggers - that one succeeds.
+    flasher.verify.side_effect = [False, True]
+    mocker.patch("software.arduino_updates.get_flasher", return_value=flasher)
+
+    result = check_and_flash(config)
+
+    assert result.attempted is True
+    assert result.flashed is True
+    flasher.flash.assert_called_once()
+    assert flasher.verify.call_count == 2
+
+
+def test_no_board_connected_fails_even_when_fingerprint_is_unchanged(tmp_path, mocker) -> None:
+    """Never report success without ever having confirmed a board is
+    present - a disconnected Arduino must fail deployment outright, on
+    both the "needs flash" and "already up to date" paths alike."""
+    config = _config(tmp_path)
+    config.firmware_path.write_bytes(b"content")
+
+    from software.arduino_updates.firmware import Firmware, FirmwareStateStore
+
+    fingerprint = Firmware.load(config.firmware_path).fingerprint
+    FirmwareStateStore(config.state_dir).write(fingerprint)
+
+    mocker.patch(
+        "software.arduino_updates.resolve_port", side_effect=BoardNotFoundError("no board")
+    )
+
+    with pytest.raises(BoardNotFoundError):
+        check_and_flash(config)
 
 
 def test_changed_firmware_flashes_verifies_and_persists_state(tmp_path, mocker) -> None:

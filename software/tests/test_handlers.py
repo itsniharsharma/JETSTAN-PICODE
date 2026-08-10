@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import logging
 
-from software.deployment.dag import DagResult, TaskOutcome
 from software.handlers import (
     CUSTOM_HANDLERS,
-    _apply_update_and_activate,
     _handle_software_available,
+    _install_and_restart,
+    _restart_process,
 )
 
 
@@ -45,59 +45,65 @@ def test_software_available_spawns_a_background_thread(mocker) -> None:
     _handle_software_available({"type": "software.available", "version": "0.0.2"})
 
     thread_cls.assert_called_once_with(
-        target=_apply_update_and_activate, args=("0.0.2",), daemon=True
+        target=_install_and_restart, args=("0.0.2",), daemon=True
     )
     thread_cls.return_value.start.assert_called_once()
 
 
-def test_apply_update_and_activate_runs_dag_on_successful_install(mocker) -> None:
+def test_install_and_restart_restarts_after_a_successful_install(mocker) -> None:
     apply_update = mocker.patch("software.handlers.updater.apply_update", return_value=True)
-    run_dag = mocker.patch(
-        "software.handlers.run_deployment_dag",
-        return_value=DagResult(outcomes=[TaskOutcome("t", "success")]),
-    )
+    restart = mocker.patch("software.handlers._restart_process")
 
-    _apply_update_and_activate("0.0.2")
+    _install_and_restart("0.0.2")
 
     apply_update.assert_called_once_with("0.0.2")
-    run_dag.assert_called_once()
+    restart.assert_called_once()
 
 
-def test_apply_update_and_activate_skips_dag_when_install_not_applied(mocker) -> None:
+def test_install_and_restart_does_not_restart_when_install_not_applied(mocker) -> None:
+    """apply_update() returning False means the requested version is
+    already installed (idempotent no-op) - nothing changed, so nothing
+    needs a fresh process to pick up."""
     mocker.patch("software.handlers.updater.apply_update", return_value=False)
-    run_dag = mocker.patch("software.handlers.run_deployment_dag")
+    restart = mocker.patch("software.handlers._restart_process")
 
-    _apply_update_and_activate("0.0.2")
+    _install_and_restart("0.0.2")
 
-    run_dag.assert_not_called()
+    restart.assert_not_called()
 
 
-def test_apply_update_and_activate_logs_warning_when_activation_fails(caplog, mocker) -> None:
+def test_install_and_restart_logs_before_restarting(caplog, mocker) -> None:
     mocker.patch("software.handlers.updater.apply_update", return_value=True)
-    mocker.patch(
-        "software.handlers.run_deployment_dag",
-        return_value=DagResult(outcomes=[TaskOutcome("t", "failed", "boom")]),
-    )
+    mocker.patch("software.handlers._restart_process")
 
-    with caplog.at_level(logging.WARNING):
-        _apply_update_and_activate("0.0.2")
+    with caplog.at_level(logging.INFO):
+        _install_and_restart("0.0.2")
 
-    assert "activation reported failures" in caplog.text
+    assert "Vehicle software 0.0.2 installed; restarting jetstan-agent to activate it." in caplog.text
 
 
-def test_software_available_end_to_end_installs_and_activates(mocker) -> None:
+def test_restart_process_shuts_down_logging_and_exits(mocker) -> None:
+    shutdown = mocker.patch("software.handlers.logging.shutdown")
+    exit_mock = mocker.patch("software.handlers.os._exit")
+
+    _restart_process()
+
+    shutdown.assert_called_once()
+    exit_mock.assert_called_once_with(0)
+
+
+def test_software_available_end_to_end_installs_then_restarts(mocker) -> None:
     """Full path through the real (synchronous-for-testing) thread:
     receiving the MQTT command results in an install attempt followed by
-    the existing deployment DAG running - the DAG is the reused
-    'activation' mechanism, not a new one invented for this feature."""
+    a process restart - activation itself happens on the next process
+    start (jetstan_agent/cli.py's existing, unmodified startup hook),
+    not in-process here. See software/handlers.py's own module docstring
+    for why an in-process activation call would be unsafe."""
     mocker.patch("software.handlers.threading.Thread", _ImmediateThread)
     apply_update = mocker.patch("software.handlers.updater.apply_update", return_value=True)
-    run_dag = mocker.patch(
-        "software.handlers.run_deployment_dag",
-        return_value=DagResult(outcomes=[TaskOutcome("t", "success")]),
-    )
+    restart = mocker.patch("software.handlers._restart_process")
 
     _handle_software_available({"type": "software.available", "version": "0.0.2"})
 
     apply_update.assert_called_once_with("0.0.2")
-    run_dag.assert_called_once()
+    restart.assert_called_once()

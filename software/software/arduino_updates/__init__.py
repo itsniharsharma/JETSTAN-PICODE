@@ -64,17 +64,44 @@ def check_and_flash(config: ArduinoConfig | None = None) -> ArduinoSyncResult:
         logger.info("No Arduino firmware found at %s; skipping.", config.firmware_path)
         return ArduinoSyncResult(attempted=False, flashed=False, detail="no firmware present")
 
+    logger.info("Firmware to deploy: %s (%s)", config.firmware_path, firmware.fingerprint[:12])
     state_store = FirmwareStateStore(config.state_dir)
-    if not state_store.needs_flash(firmware):
-        logger.info(
-            "Arduino firmware unchanged (%s); skipping flash.", firmware.fingerprint[:12]
-        )
-        return ArduinoSyncResult(attempted=False, flashed=False, detail="already up to date")
+    flasher = get_flasher(config.board_profile.family)
 
+    # Port is resolved unconditionally, before any skip decision: if no
+    # Arduino is connected at all, this must fail loudly, never report a
+    # quiet "already up to date" that never actually checked the board is
+    # even there.
     port = resolve_port(config.port)
     logger.info("Arduino detected on %s", port)
 
-    flasher = get_flasher(config.board_profile.family)
+    # A recorded "already flashed" is only ever as trustworthy as the last
+    # time this process itself confirmed it - the board could have been
+    # swapped, reflashed out-of-band, or state_dir restored from a stale
+    # backup. Re-verify against the real board instead of trusting the
+    # persisted fingerprint blindly; only skip the actual flash if the
+    # board's own contents agree.
+    if not state_store.needs_flash(firmware):
+        logger.info(
+            "Persisted state says %s is already flashed; confirming against the board "
+            "before trusting that.",
+            firmware.fingerprint[:12],
+        )
+        if flasher.verify(port, firmware, config):
+            logger.info(
+                "Confirmed on %s: board already runs %s; nothing to flash.",
+                port,
+                firmware.fingerprint[:12],
+            )
+            return ArduinoSyncResult(
+                attempted=False, flashed=False, detail="already up to date (verified on-board)"
+            )
+        logger.warning(
+            "Persisted state disagreed with the board's actual contents - re-flashing "
+            "%s to be sure.",
+            firmware.fingerprint[:12],
+        )
+
     flasher.flash(port, firmware, config)
     verify_flash(port, firmware, config, flasher)
 

@@ -78,15 +78,29 @@ def compile_sketch(config: ArduinoConfig) -> CompileResult:
         raise FirmwareNotFoundError(f"Arduino sketch source not found: {config.firmware_source}")
 
     source_fingerprint = _fingerprint_source(config.firmware_source)
+    logger.info(
+        "Firmware source: %s (fingerprint %s)", config.firmware_source, source_fingerprint[:12]
+    )
     state_store = SourceStateStore(config.state_dir)
-    if state_store.read() == source_fingerprint and config.firmware_path.is_file():
-        logger.info("Arduino source unchanged; skipping compile.")
+    previous_fingerprint = state_store.read()
+    if previous_fingerprint == source_fingerprint and config.firmware_path.is_file():
+        logger.info(
+            "Compile skipped: source fingerprint unchanged since the last build (%s); "
+            "output HEX still present at %s.",
+            source_fingerprint[:12],
+            config.firmware_path,
+        )
         return CompileResult(hex_path=config.firmware_path, skipped=True)
 
     arduino_cli = _require_arduino_cli(config.arduino_cli_path)
     fqbn = config.board_profile.fqbn
 
-    logger.info("Compile started (%s, fqbn=%s)", config.firmware_source.name, fqbn)
+    logger.info(
+        "Compile started: source changed (previous %s -> current %s), fqbn=%s",
+        previous_fingerprint[:12] if previous_fingerprint else "none",
+        source_fingerprint[:12],
+        fqbn,
+    )
     with tempfile.TemporaryDirectory(prefix="jetstan-arduino-build-") as tmp_dir:
         command = [
             arduino_cli,
@@ -103,6 +117,7 @@ def compile_sketch(config: ArduinoConfig) -> CompileResult:
             "--output-dir",
             tmp_dir,
         ]
+        logger.info("Compile command: %s", " ".join(command))
         try:
             result = subprocess.run(
                 command,
@@ -134,7 +149,7 @@ def compile_sketch(config: ArduinoConfig) -> CompileResult:
         atomic_write(config.firmware_path, produced_path.read_bytes())
 
     state_store.write(source_fingerprint)
-    logger.info("Compile completed")
+    logger.info("Compile completed: output HEX at %s (%s)", config.firmware_path, source_fingerprint[:12])
     return CompileResult(hex_path=config.firmware_path, skipped=False)
 
 

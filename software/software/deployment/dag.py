@@ -33,10 +33,19 @@ class Task:
     codebase). ``critical=False`` lets downstream tasks proceed even if
     this one fails; ``critical=True`` (the default) marks every task
     that (transitively) depends on it as skipped instead.
+
+    ``run`` may optionally return a short string describing what
+    actually happened (e.g. "compiled" vs "skipped: source unchanged"),
+    captured into the resulting ``TaskOutcome.detail`` on success. A
+    task returning ``None`` behaves exactly as before - this is additive,
+    not required. Exists because "didn't raise" and "genuinely did the
+    work" are different facts a caller may need to tell apart (see
+    ``software/deployment/pipeline.py``'s Arduino tasks) - ``dag.py``
+    itself still has no idea what any of that means.
     """
 
     name: str
-    run: Callable[[], None]
+    run: Callable[[], "str | None"]
     depends_on: tuple[str, ...] = ()
     critical: bool = True
 
@@ -84,7 +93,7 @@ def run_dag(tasks: Sequence[Task]) -> DagResult:
 
         logger.info("Task '%s' started", task.name)
         try:
-            task.run()
+            detail = task.run()
         except Exception as exc:  # noqa: BLE001 - a task's failure must not crash the runner
             logger.error("Task '%s' failed: %s", task.name, exc)
             outcomes.append(TaskOutcome(task.name, "failed", str(exc)))
@@ -92,8 +101,8 @@ def run_dag(tasks: Sequence[Task]) -> DagResult:
                 blocked.add(task.name)
             continue
 
-        logger.info("Task '%s' completed", task.name)
-        outcomes.append(TaskOutcome(task.name, "success"))
+        logger.info("Task '%s' completed%s", task.name, f" ({detail})" if detail else "")
+        outcomes.append(TaskOutcome(task.name, "success", detail or ""))
 
     return DagResult(outcomes=outcomes)
 

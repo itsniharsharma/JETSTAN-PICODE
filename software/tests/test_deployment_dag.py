@@ -122,3 +122,20 @@ def test_empty_dag_returns_empty_result() -> None:
     result = run_dag([])
     assert result.outcomes == []
     assert result.all_succeeded is True
+
+
+def test_task_return_value_is_captured_as_the_success_detail() -> None:
+    """A task can optionally report what it actually did (e.g. "compiled"
+    vs "skipped: unchanged") - "didn't raise" and "genuinely did the
+    work" are different facts a caller may need to tell apart."""
+    result = run_dag([Task(name="a", run=lambda: "compiled: firmware.hex")])
+
+    assert result.outcomes[0].status == "success"
+    assert result.outcomes[0].detail == "compiled: firmware.hex"
+
+
+def test_task_returning_none_still_has_an_empty_detail() -> None:
+    result = run_dag([Task(name="a", run=lambda: None)])
+
+    assert result.outcomes[0].status == "success"
+    assert result.outcomes[0].detail == ""

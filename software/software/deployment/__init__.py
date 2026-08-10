@@ -19,6 +19,10 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["run_deployment_dag"]
 
+# The one task whose own outcome actually determines whether the vehicle
+# runs what this release intends - see _log_activation_verdict below.
+_FLASH_TASK_NAME = "flash_arduino_firmware"
+
 
 def run_deployment_dag() -> DagResult:
     """Run this project's deployment DAG. Never raises.
@@ -29,7 +33,35 @@ def run_deployment_dag() -> DagResult:
     never prevent the OTA agent from starting and connecting to MQTT.
     """
     try:
-        return run_dag(build_pipeline())
+        result = run_dag(build_pipeline())
     except Exception:  # noqa: BLE001 - intentional: see docstring
         logger.exception("Deployment DAG failed unexpectedly.")
+        logger.error("Vehicle software activation FAILED: deployment DAG raised unexpectedly.")
         return DagResult(outcomes=[])
+
+    _log_activation_verdict(result)
+    return result
+
+
+def _log_activation_verdict(result: DagResult) -> None:
+    """One honest, final line - never "activated" merely because no task
+    raised an exception. Keyed specifically off flash_arduino_firmware's
+    own outcome, since that is the one physical step that determines
+    whether the board actually runs what this release intends: a
+    "success" status there already means either a real, verified flash or
+    a skip that was itself confirmed against the board (see
+    arduino_updates/__init__.py's check_and_flash) - either is a
+    legitimate, honest "activated". A "failed" or dependency-"skipped"
+    status there means it is not, regardless of what any other task did.
+    """
+    outcomes_by_name = {outcome.name: outcome for outcome in result.outcomes}
+    flash_outcome = outcomes_by_name.get(_FLASH_TASK_NAME)
+
+    if flash_outcome is None:
+        logger.error("Vehicle software activation FAILED: flash task did not run at all.")
+        return
+    if flash_outcome.status != "success":
+        logger.error("Vehicle software activation FAILED: %s", flash_outcome.detail)
+        return
+
+    logger.info("Vehicle software activation: %s", flash_outcome.detail)

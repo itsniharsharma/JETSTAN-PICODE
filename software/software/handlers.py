@@ -15,16 +15,40 @@ cloud-logics's ``POST /deploy`` (see
 never by the agent's own release/self-update path. Handled entirely
 here, not in ``jetstan_agent``, so the agent never needs to know
 ``jetstan_ev_software`` exists.
+
+Install-then-restart, not install-then-activate-in-process: by the time
+this handler runs, ``jetstan_agent`` (and this module) were already
+imported once, at process startup - ``pip install --upgrade`` rewrites
+files on disk, but Python never re-executes an already-cached module's
+source just because the file underneath it changed. Calling
+``run_deployment_dag()`` directly from here would run whatever compile/
+flash/telemetry *logic* happened to be in memory from process start,
+silently ignoring any change to that logic a new release shipped (a
+firmware *content* change like ``motor_test.ino``'s speed default still
+gets picked up either way, since that's read from disk fresh on every
+call - but deployment *code* changes would not be). Restarting gets a
+genuinely fresh interpreter for both; the existing
+``jetstan_agent/cli.py::_run_deployment_pipeline()`` hook (unmodified,
+already runs on every process start, before the MQTT loop) is what
+actually activates the freshly-installed version - the same
+restart-then-reactivate pattern jetstan_agent's own ``ota.available``
+path already uses for itself (see ``jetstan_agent/updater.py``'s
+``trigger_restart``). No jetstan_agent import needed for this: it's the
+same already-running process calling ``os._exit()`` on itself: systemd's
+own ``Restart=always`` (already configured for the jetstan-agent unit)
+does the rest, and ``supervisor.py``'s rollback logic is a no-op here
+since no update marker is written - that machinery is scoped
+specifically to jetstan-agent's own version, not vehicle software.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from typing import Any, Callable
 
 from software import updater
-from software.deployment import run_deployment_dag
 
 logger = logging.getLogger(__name__)
 
@@ -46,27 +70,30 @@ def _handle_software_available(command: dict[str, Any]) -> None:
     # reasoning as jetstan_agent/message_router.py's own
     # _handle_ota_available.
     threading.Thread(
-        target=_apply_update_and_activate, args=(target_version,), daemon=True
+        target=_install_and_restart, args=(target_version,), daemon=True
     ).start()
 
 
-def _apply_update_and_activate(target_version: str | None) -> None:
+def _install_and_restart(target_version: str | None) -> None:
     if not updater.apply_update(target_version):
         return
 
-    # Reuse the existing deployment DAG as "activation" - the same one
-    # jetstan_agent/cli.py already runs after every OTA-triggered restart
-    # (see software/deployment/pipeline.py). Never raises (run_deployment_dag's
-    # own contract); a failed activation is reported, not crashed on.
-    result = run_deployment_dag()
-    if result.all_succeeded:
-        logger.info("Vehicle software %s installed and activated.", target_version)
-    else:
-        logger.warning(
-            "Vehicle software %s installed, but activation reported failures: %s",
-            target_version,
-            [o for o in result.outcomes if o.status != "success"],
-        )
+    logger.info(
+        "Vehicle software %s installed; restarting jetstan-agent to activate it.",
+        target_version,
+    )
+    _restart_process()
+
+
+def _restart_process() -> None:
+    """Exit so systemd's Restart=always relaunches into the fresh install.
+
+    Deliberately abrupt, mirroring jetstan_agent/updater.py's own
+    trigger_restart(): flushes logging first, then terminates immediately
+    without further Python cleanup.
+    """
+    logging.shutdown()
+    os._exit(0)
 
 
 CUSTOM_HANDLERS: dict[str, CommandHandler] = {

@@ -36,12 +36,16 @@ def test_compile_task_delegates_to_compile_sketch_when_enabled(mocker) -> None:
     mocker.patch(
         "software.arduino_updates.config.ArduinoConfig.from_env", return_value=config
     )
-    compile_sketch = mocker.patch("software.arduino_updates.compiler.compile_sketch")
+    compile_sketch = mocker.patch(
+        "software.arduino_updates.compiler.compile_sketch",
+        return_value=mocker.Mock(skipped=False, hex_path="/var/lib/jetstan/firmware.hex"),
+    )
 
     tasks = {task.name: task for task in build_pipeline()}
-    tasks["compile_arduino_firmware"].run()
+    detail = tasks["compile_arduino_firmware"].run()
 
     compile_sketch.assert_called_once_with(config)
+    assert detail == "compiled: /var/lib/jetstan/firmware.hex"
 
 
 def test_compile_task_is_a_no_op_when_disabled(mocker) -> None:
@@ -52,9 +56,10 @@ def test_compile_task_is_a_no_op_when_disabled(mocker) -> None:
     compile_sketch = mocker.patch("software.arduino_updates.compiler.compile_sketch")
 
     tasks = {task.name: task for task in build_pipeline()}
-    tasks["compile_arduino_firmware"].run()
+    detail = tasks["compile_arduino_firmware"].run()
 
     compile_sketch.assert_not_called()
+    assert detail == "skipped: disabled"
 
 
 def test_compile_task_is_a_no_op_when_auto_compile_disabled(mocker) -> None:
@@ -65,9 +70,24 @@ def test_compile_task_is_a_no_op_when_auto_compile_disabled(mocker) -> None:
     compile_sketch = mocker.patch("software.arduino_updates.compiler.compile_sketch")
 
     tasks = {task.name: task for task in build_pipeline()}
-    tasks["compile_arduino_firmware"].run()
+    detail = tasks["compile_arduino_firmware"].run()
 
     compile_sketch.assert_not_called()
+    assert detail == "skipped: disabled"
+
+
+def test_compile_task_reports_skip_reason_when_source_unchanged(mocker) -> None:
+    config = mocker.Mock(enabled=True, auto_compile=True)
+    mocker.patch("software.arduino_updates.config.ArduinoConfig.from_env", return_value=config)
+    mocker.patch(
+        "software.arduino_updates.compiler.compile_sketch",
+        return_value=mocker.Mock(skipped=True, hex_path="/var/lib/jetstan/firmware.hex"),
+    )
+
+    tasks = {task.name: task for task in build_pipeline()}
+    detail = tasks["compile_arduino_firmware"].run()
+
+    assert detail == "skipped: source unchanged"
 
 
 def test_flash_task_delegates_to_check_and_flash(mocker) -> None:
@@ -121,30 +141,27 @@ def test_flash_task_does_not_clear_pending_motor_command_when_flash_skipped(mock
     clear_pending_command.assert_not_called()
 
 
-def test_flash_task_logs_truthfully_when_skipped(mocker, caplog) -> None:
+def test_flash_task_reports_skip_reason_truthfully(mocker) -> None:
     """The regression this guards against: dag.py's own 'Task completed'
-    log line is identical whether real work happened or everything was
-    skipped as unchanged - the task itself must say which one it was."""
-    import logging as _logging
-
+    log line used to be identical whether real work happened or
+    everything was skipped as unchanged - the task's return value (now
+    surfaced in TaskOutcome.detail, see dag.py) must say which one it
+    was, not just a generic 'completed'."""
     config = mocker.Mock(state_dir="/var/lib/jetstan")
     mocker.patch("software.arduino_updates.config.ArduinoConfig.from_env", return_value=config)
     mocker.patch(
         "software.arduino_updates.check_and_flash",
-        return_value=mocker.Mock(flashed=False, detail="already up to date"),
+        return_value=mocker.Mock(flashed=False, detail="already up to date (verified on-board)"),
     )
     mocker.patch("software.sensors.motor_control.clear_pending_command")
 
     tasks = {task.name: task for task in build_pipeline()}
-    with caplog.at_level(_logging.INFO):
-        tasks["flash_arduino_firmware"].run()
+    detail = tasks["flash_arduino_firmware"].run()
 
-    assert "Arduino flash skipped" in caplog.text
+    assert detail == "skipped: already up to date (verified on-board)"
 
 
-def test_flash_task_logs_truthfully_when_a_real_flash_happened(mocker, caplog) -> None:
-    import logging as _logging
-
+def test_flash_task_reports_a_real_flash_truthfully(mocker) -> None:
     config = mocker.Mock(state_dir="/var/lib/jetstan")
     mocker.patch("software.arduino_updates.config.ArduinoConfig.from_env", return_value=config)
     mocker.patch(
@@ -154,44 +171,9 @@ def test_flash_task_logs_truthfully_when_a_real_flash_happened(mocker, caplog) -
     mocker.patch("software.sensors.motor_control.clear_pending_command")
 
     tasks = {task.name: task for task in build_pipeline()}
-    with caplog.at_level(_logging.INFO):
-        tasks["flash_arduino_firmware"].run()
+    detail = tasks["flash_arduino_firmware"].run()
 
-    assert "Arduino flash performed" in caplog.text
-
-
-def test_compile_task_logs_truthfully_when_skipped(mocker, caplog) -> None:
-    import logging as _logging
-
-    config = mocker.Mock(enabled=True, auto_compile=True)
-    mocker.patch("software.arduino_updates.config.ArduinoConfig.from_env", return_value=config)
-    mocker.patch(
-        "software.arduino_updates.compiler.compile_sketch",
-        return_value=mocker.Mock(skipped=True, hex_path="/var/lib/jetstan/firmware.hex"),
-    )
-
-    tasks = {task.name: task for task in build_pipeline()}
-    with caplog.at_level(_logging.INFO):
-        tasks["compile_arduino_firmware"].run()
-
-    assert "Arduino compile skipped" in caplog.text
-
-
-def test_compile_task_logs_truthfully_when_new_firmware_is_built(mocker, caplog) -> None:
-    import logging as _logging
-
-    config = mocker.Mock(enabled=True, auto_compile=True)
-    mocker.patch("software.arduino_updates.config.ArduinoConfig.from_env", return_value=config)
-    mocker.patch(
-        "software.arduino_updates.compiler.compile_sketch",
-        return_value=mocker.Mock(skipped=False, hex_path="/var/lib/jetstan/firmware.hex"),
-    )
-
-    tasks = {task.name: task for task in build_pipeline()}
-    with caplog.at_level(_logging.INFO):
-        tasks["compile_arduino_firmware"].run()
-
-    assert "Arduino compile produced new firmware" in caplog.text
+    assert detail == "flashed+verified: a1b2c3d4"
 
 
 def test_install_python_dependencies_task_delegates_when_enabled(mocker) -> None:

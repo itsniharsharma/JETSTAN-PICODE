@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jetstan_ev_software"
-version = "0.0.5"
+version = "0.0.6"
 description = "Jetstan vehicle software - the OTA-deployable application payload that runs on the vehicle's Raspberry Pi (import package: software)."
 requires-python = ">=3.11"
 dependencies = [

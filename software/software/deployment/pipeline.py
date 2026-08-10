@@ -21,22 +21,21 @@ _INSTALL_PYTHON_DEPENDENCIES = "install_python_dependencies"
 _START_SERIAL_TELEMETRY = "start_serial_telemetry"
 
 
-def _compile_arduino_task() -> None:
+def _compile_arduino_task() -> str:
     from software.arduino_updates.compiler import compile_sketch
     from software.arduino_updates.config import ArduinoConfig
 
     config = ArduinoConfig.from_env()
     if not config.enabled or not config.auto_compile:
-        return
+        return "skipped: disabled"
 
     result = compile_sketch(config)
     if result.skipped:
-        logger.info("Arduino compile skipped: source unchanged since the last build.")
-    else:
-        logger.info("Arduino compile produced new firmware: %s", result.hex_path)
+        return "skipped: source unchanged"
+    return f"compiled: {result.hex_path}"
 
 
-def _flash_arduino_task() -> None:
+def _flash_arduino_task() -> str:
     from software.arduino_updates import check_and_flash
     from software.arduino_updates.config import ArduinoConfig
     from software.sensors.motor_control import clear_pending_command
@@ -45,10 +44,8 @@ def _flash_arduino_task() -> None:
     result = check_and_flash(config)
 
     if not result.flashed:
-        logger.info("Arduino flash skipped: %s", result.detail)
-        return
+        return f"skipped: {result.detail}"
 
-    logger.info("Arduino flash performed (%s).", result.detail)
     # A real flash resets the board's RAM to the freshly-compiled
     # firmware's own boot default - a motor command written before this
     # flash must not be replayed by start_serial_telemetry (the next
@@ -56,6 +53,7 @@ def _flash_arduino_task() -> None:
     # the skip path above: nothing on the board changed, so whatever was
     # last commanded is still consistent with what's actually running.
     clear_pending_command(config.state_dir)
+    return f"flashed+verified: {result.detail}"
 
 
 def _install_python_dependencies_task() -> None:
