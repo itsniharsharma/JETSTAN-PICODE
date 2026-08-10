@@ -127,6 +127,15 @@ class PackageTarget:
 PACKAGES: dict[str, PackageTarget] = {
     "agent": PackageTarget(name="jetstan-agent", source_dir=REPO_ROOT / "jetstan-agent"),
     "cli": PackageTarget(name="jetstan-cli", source_dir=REPO_ROOT / "jetstan-cli"),
+    # jetstan_ev_software - the vehicle software payload, independently
+    # versioned from both packages above. Deliberately does NOT trigger
+    # publish_ota_message() below (that call is gated on target.name ==
+    # "jetstan-agent"): a software release being published to PyPI and a
+    # software release being pushed to a specific batch are two separate
+    # actions (release vs. deploy - see cloud_logics/api/deploy.py's own
+    # module comment) - `jetstan deploy --release X --batch Y` is what
+    # notifies devices, not this script.
+    "software": PackageTarget(name="jetstan_ev_software", source_dir=REPO_ROOT / "software"),
 }
 
 

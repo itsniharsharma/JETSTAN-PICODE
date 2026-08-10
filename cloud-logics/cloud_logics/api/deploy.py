@@ -37,6 +37,17 @@ from cloud_logics.deployment_engine.service import DeploymentEngine
 
 router = APIRouter(prefix="/deploy", tags=["deploy"])
 
+# POST /deploy is the vehicle-software deployment path - "release" here
+# always means a jetstan_ev_software version, never jetstan-agent's own
+# version. Agent releases are published (and their own OTA trigger sent)
+# entirely separately, via `jetstan release --package agent` / jetstan_deploy.py's
+# publish_ota_message() - that path never touches this endpoint, and this
+# endpoint never touches that one. Keeping this name as a single constant,
+# not a request field, is deliberate: which PyPI project "vehicle software"
+# means is this service's own decision, not something a caller should be
+# able to influence per-request.
+_VEHICLE_SOFTWARE_PACKAGE_NAME = "jetstan_ev_software"
+
 
 def _build_engine(pool: AsyncConnectionPool = Depends(get_db_pool)) -> DeploymentEngine:
     """Composition root: the one place concrete infrastructure is wired
@@ -60,7 +71,7 @@ def _build_engine(pool: AsyncConnectionPool = Depends(get_db_pool)) -> Deploymen
         ) from exc
 
     return DeploymentEngine(
-        release_validator=PyPIReleaseValidator(),
+        release_validator=PyPIReleaseValidator(package_name=_VEHICLE_SOFTWARE_PACKAGE_NAME),
         device_selector=PostgresDeviceSelector(pool),
         publisher=MqttDeploymentPublisher(mqtt_config),
     )

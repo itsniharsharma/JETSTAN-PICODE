@@ -28,7 +28,7 @@ async def test_returns_true_when_pypi_returns_200(mocker) -> None:
         return_value=_http_response(mocker, 200),
     )
 
-    assert await PyPIReleaseValidator().release_exists("2.5.0") is True
+    assert await PyPIReleaseValidator("jetstan_ev_software").release_exists("2.5.0") is True
 
 
 async def test_returns_false_on_a_definitive_404(mocker) -> None:
@@ -38,7 +38,7 @@ async def test_returns_false_on_a_definitive_404(mocker) -> None:
         side_effect=error,
     )
 
-    assert await PyPIReleaseValidator().release_exists("9.9.9") is False
+    assert await PyPIReleaseValidator("jetstan_ev_software").release_exists("9.9.9") is False
 
 
 async def test_propagates_non_404_http_errors_rather_than_treating_them_as_not_found(mocker) -> None:
@@ -49,7 +49,7 @@ async def test_propagates_non_404_http_errors_rather_than_treating_them_as_not_f
     )
 
     with pytest.raises(urllib.error.HTTPError):
-        await PyPIReleaseValidator().release_exists("2.5.0")
+        await PyPIReleaseValidator("jetstan_ev_software").release_exists("2.5.0")
 
 
 async def test_propagates_connectivity_errors_rather_than_blocking_silently(mocker) -> None:
@@ -62,4 +62,21 @@ async def test_propagates_connectivity_errors_rather_than_blocking_silently(mock
     )
 
     with pytest.raises(urllib.error.URLError):
-        await PyPIReleaseValidator().release_exists("2.5.0")
+        await PyPIReleaseValidator("jetstan_ev_software").release_exists("2.5.0")
+
+
+async def test_checks_the_constructor_supplied_package_name_not_a_hardcoded_one(mocker) -> None:
+    """The regression this whole feature was built to fix: this adapter
+    must validate whichever distribution it was constructed with (e.g.
+    the vehicle-software package), never a package name baked into this
+    module - see api/deploy.py's own _VEHICLE_SOFTWARE_PACKAGE_NAME."""
+    urlopen = mocker.patch(
+        "cloud_logics.deployment_engine.adapters.pypi_release_validator.urllib.request.urlopen",
+        return_value=_http_response(mocker, 200),
+    )
+
+    await PyPIReleaseValidator("jetstan_ev_software").release_exists("0.0.1")
+
+    requested_url = urlopen.call_args.args[0]
+    assert "jetstan_ev_software" in requested_url
+    assert "jetstan-agent" not in requested_url

@@ -1,12 +1,21 @@
 """MQTT publisher - implements ``DeploymentPublisherPort``.
 
-Publishes the *exact* ``{"type": "ota.available", "version": ...}``
-message ``jetstan-cli/jetstan_cli/jetstan_deploy.py`` already publishes,
-to the same topic, via the same one-shot ``paho.mqtt.publish.single()``
-call (not a persistent connection) - "reuse the existing MQTT
-architecture, do not redesign the agent" applied literally.
-``jetstan_agent/message_router.py`` already knows how to handle this
-exact message; this adapter sends nothing new.
+Publishes ``{"type": "software.available", "version": ...}`` - a
+*vehicle-software* release notification, deliberately distinct from
+``{"type": "ota.available", ...}`` (``jetstan-cli/jetstan_cli/jetstan_deploy.py``'s
+own agent-self-update trigger, published via a separate path entirely -
+see ``api/deploy.py``'s own module comment). Conflating the two would
+mean a `jetstan deploy` push gets interpreted by
+``jetstan_agent/message_router.py``'s built-in ``ota.available`` handler
+as "upgrade jetstan-agent itself," which is never what this endpoint
+means. ``software.available`` is handled entirely by
+``software/handlers.py``'s ``CUSTOM_HANDLERS`` - ``jetstan_agent`` never
+needs to know this message type exists.
+
+This adapter reuses the same one-shot ``paho.mqtt.publish.single()``
+call (not a persistent connection) jetstan_deploy.py's own OTA trigger
+already uses - "reuse the existing MQTT architecture, do not redesign
+the agent" applied literally, just for a different message type.
 
 This is also, deliberately, the full extent of what a deployment
 actually does to devices today: every device subscribed to the topic
@@ -43,7 +52,7 @@ class MqttDeploymentPublisher:
         return await asyncio.to_thread(self._publish_sync, release_version)
 
     def _publish_sync(self, release_version: str) -> bool:
-        payload = json.dumps({"type": "ota.available", "version": release_version})
+        payload = json.dumps({"type": "software.available", "version": release_version})
         try:
             mqtt_publish.single(
                 self._config.topic,

@@ -13,10 +13,12 @@ docstring on why there is no deployment id or history).
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 
-from cloud_logics.deployment_engine.domain import DeploymentResult
+from cloud_logics.deployment_engine.domain import DeploymentResult, MatchedDevice
 from cloud_logics.deployment_engine.errors import (
     NoFiltersProvidedError,
     NoMatchingDevicesError,
@@ -172,6 +174,62 @@ def test_deploy_returns_503_when_mqtt_not_configured(monkeypatch) -> None:
 
     assert response.status_code == 503
     assert "unavailable" in response.json()["detail"]
+
+
+class _FakeDeviceSelector:
+    """Stands in for PostgresDeviceSelector - no real PostgreSQL needed to
+    prove _build_engine's real (non-overridden) wiring end to end."""
+
+    def __init__(self, pool) -> None:
+        del pool
+
+    async def find_matching(self, filters):
+        del filters
+        return [MatchedDevice(device_uuid="11111111-1111-1111-1111-111111111111", serial_number="S1")]
+
+
+def test_deploy_end_to_end_validates_software_and_publishes_software_available(
+    monkeypatch, mocker
+) -> None:
+    """_build_engine's real (non-overridden) wiring, not _FakeEngine -
+    proves a real `jetstan deploy` request validates jetstan_ev_software
+    (never jetstan-agent) on PyPI and publishes 'software.available'
+    (never 'ota.available') for the matched batch, end to end. This is
+    the exact regression the vehicle-software deployment path exists to
+    fix - see cloud_logics/api/deploy.py's own module comment."""
+    monkeypatch.setenv("MQTT_HOST", "broker.example.com")
+    monkeypatch.setenv("MQTT_USERNAME", "u")
+    monkeypatch.setenv("MQTT_PASSWORD", "p")
+    mocker.patch("cloud_logics.api.deploy.PostgresDeviceSelector", _FakeDeviceSelector)
+
+    urlopen_response = mocker.MagicMock()
+    urlopen_response.status = 200
+    urlopen_response.__enter__.return_value = urlopen_response
+    urlopen = mocker.patch(
+        "cloud_logics.deployment_engine.adapters.pypi_release_validator.urllib.request.urlopen",
+        return_value=urlopen_response,
+    )
+    publish_single = mocker.patch(
+        "cloud_logics.deployment_engine.adapters.mqtt_deployment_publisher.mqtt_publish.single"
+    )
+
+    from cloud_logics.main import app
+
+    with TestClient(app) as test_client:
+        response = test_client.post(
+            "/deploy", json={"release": "0.0.1", "batch": "MFG-20260808-L01"}
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"release": "0.0.1", "matched_device_count": 1, "published": True}
+
+    requested_url = urlopen.call_args.args[0]
+    assert "jetstan_ev_software" in requested_url
+    assert "jetstan-agent" not in requested_url
+
+    published_payload = json.loads(publish_single.call_args.kwargs["payload"])
+    assert published_payload == {"type": "software.available", "version": "0.0.1"}
+    assert published_payload["type"] != "ota.available"
 
 
 def test_no_list_or_show_endpoints_exist() -> None:

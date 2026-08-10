@@ -16,10 +16,13 @@ _CONFIG = MQTTConfig(
 )
 
 
-async def test_publishes_the_same_ota_available_message_the_agent_already_handles(mocker) -> None:
-    """Reuse, not redesign: the payload must be byte-for-byte the shape
-    jetstan_agent/message_router.py's _handle_ota_available already
-    parses, and the shape jetstan_deploy.py already publishes today."""
+async def test_publishes_a_software_available_message_not_ota_available(mocker) -> None:
+    """The regression this test guards against: a vehicle-software
+    deployment must never publish 'ota.available', which
+    jetstan_agent/message_router.py's built-in handler would interpret
+    as 'upgrade jetstan-agent itself'. 'software.available' is routed
+    entirely through software/handlers.py's CUSTOM_HANDLERS instead -
+    jetstan_agent's own OTA handler never sees it."""
     publish_single = mocker.patch(
         "cloud_logics.deployment_engine.adapters.mqtt_deployment_publisher.mqtt_publish.single"
     )
@@ -30,7 +33,9 @@ async def test_publishes_the_same_ota_available_message_the_agent_already_handle
     publish_single.assert_called_once()
     call = publish_single.call_args
     assert call.args[0] == "jetstan/demo/update"
-    assert json.loads(call.kwargs["payload"]) == {"type": "ota.available", "version": "2.5.0"}
+    payload = json.loads(call.kwargs["payload"])
+    assert payload == {"type": "software.available", "version": "2.5.0"}
+    assert payload["type"] != "ota.available"
     assert call.kwargs["hostname"] == "broker.example.com"
     assert call.kwargs["auth"] == {"username": "u", "password": "p"}
 

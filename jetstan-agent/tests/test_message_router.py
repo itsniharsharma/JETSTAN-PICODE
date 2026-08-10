@@ -131,6 +131,29 @@ def test_custom_handler_from_software_package_is_routed(caplog) -> None:
     assert "Pong from /software!" in caplog.text
 
 
+def test_software_available_never_reaches_the_agents_own_updater(mocker) -> None:
+    """The regression this test guards against: 'software.available' must
+    route to software/handlers.py's own handler (via the existing
+    CUSTOM_HANDLERS merge), never to jetstan_agent's built-in
+    ota.available path - jetstan_agent.updater.apply_update (which
+    upgrades jetstan-agent itself) must never fire for a vehicle-software
+    deployment."""
+    pytest.importorskip(
+        "software.handlers",
+        reason="cross-package integration test - requires software installed alongside jetstan_agent",
+    )
+    mocker.patch("software.handlers.threading.Thread", _ImmediateThread)
+    agent_apply_update = mocker.patch("jetstan_agent.message_router.updater.apply_update")
+    software_apply_update = mocker.patch(
+        "software.handlers.updater.apply_update", return_value=False
+    )
+
+    route_message(json.dumps({"type": "software.available", "version": "0.0.2"}).encode())
+
+    agent_apply_update.assert_not_called()
+    software_apply_update.assert_called_once_with("0.0.2")
+
+
 def test_load_custom_handlers_returns_empty_dict_when_software_missing(mocker) -> None:
     real_import = builtins.__import__
 
