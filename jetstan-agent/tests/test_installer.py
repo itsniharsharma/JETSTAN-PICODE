@@ -119,6 +119,41 @@ def test_dialout_group_membership_skipped_when_group_absent(rig) -> None:
     assert not any(cmd[:1] == ["usermod"] for cmd in rig.run_calls)
 
 
+def test_fresh_install_installs_vehicle_software_into_the_same_venv(rig) -> None:
+    """The regression this guards against: message_router.py's
+    CUSTOM_HANDLERS mechanism imports `software.handlers` in-process, so
+    a Pi that never had jetstan_ev_software installed reports every
+    application command (including software.available) as "Unknown
+    command type" - not because jetstan-agent is stale, but because this
+    package was never present at all."""
+    installer.main([])
+
+    assert any(
+        cmd[:5] == [str(installer._venv_python()), "-m", "pip", "install", "--no-input"]
+        and cmd[-1] == "jetstan_ev_software"
+        for cmd in rig.run_calls
+    )
+
+
+def test_vehicle_software_install_failure_does_not_fail_the_whole_install(rig, caplog) -> None:
+    """Best-effort, same as _ensure_dialout_group_membership: a missing
+    or not-yet-published release must not block jetstan-agent itself
+    from installing and running."""
+    real_fake_run = installer.subprocess.run.side_effect
+
+    def failing_fake_run(command, **kwargs):
+        if command[-1] == "jetstan_ev_software":
+            return _completed(command, returncode=1, stdout="")
+        return real_fake_run(command, **kwargs)
+
+    installer.subprocess.run.side_effect = failing_fake_run
+
+    result = installer.main([])
+
+    assert result == 0
+    assert "Could not install jetstan_ev_software" in caplog.text
+
+
 def test_fresh_install_skips_verification_with_blank_credentials(rig, caplog) -> None:
     result = installer.main([])
 

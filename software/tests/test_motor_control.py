@@ -10,6 +10,7 @@ import pytest
 from software.sensors.motor_control import (
     MAX_SPEED_PERCENT,
     MIN_SPEED_PERCENT,
+    clear_pending_command,
     read_pending_command,
     write_speed_command,
 )
@@ -52,3 +53,17 @@ def test_write_accepts_boundary_and_mid_range_values(tmp_path, value) -> None:
 def test_write_raises_for_out_of_range_values(tmp_path, value) -> None:
     with pytest.raises(ValueError):
         write_speed_command(tmp_path, value)
+
+
+def test_clear_removes_a_pending_command(tmp_path) -> None:
+    write_speed_command(tmp_path, 95)
+
+    clear_pending_command(tmp_path)
+
+    assert read_pending_command(tmp_path) is None
+
+
+def test_clear_is_a_no_op_when_nothing_was_ever_written(tmp_path) -> None:
+    clear_pending_command(tmp_path)  # must not raise
+
+    assert read_pending_command(tmp_path) is None

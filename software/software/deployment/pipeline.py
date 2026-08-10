@@ -9,7 +9,11 @@ their own ``depends_on`` - ``dag.py`` itself never needs to change.
 
 from __future__ import annotations
 
+import logging
+
 from software.deployment.dag import Task
+
+logger = logging.getLogger(__name__)
 
 _COMPILE_ARDUINO_FIRMWARE = "compile_arduino_firmware"
 _FLASH_ARDUINO_FIRMWARE = "flash_arduino_firmware"
@@ -24,13 +28,34 @@ def _compile_arduino_task() -> None:
     config = ArduinoConfig.from_env()
     if not config.enabled or not config.auto_compile:
         return
-    compile_sketch(config)
+
+    result = compile_sketch(config)
+    if result.skipped:
+        logger.info("Arduino compile skipped: source unchanged since the last build.")
+    else:
+        logger.info("Arduino compile produced new firmware: %s", result.hex_path)
 
 
 def _flash_arduino_task() -> None:
     from software.arduino_updates import check_and_flash
+    from software.arduino_updates.config import ArduinoConfig
+    from software.sensors.motor_control import clear_pending_command
 
-    check_and_flash()
+    config = ArduinoConfig.from_env()
+    result = check_and_flash(config)
+
+    if not result.flashed:
+        logger.info("Arduino flash skipped: %s", result.detail)
+        return
+
+    logger.info("Arduino flash performed (%s).", result.detail)
+    # A real flash resets the board's RAM to the freshly-compiled
+    # firmware's own boot default - a motor command written before this
+    # flash must not be replayed by start_serial_telemetry (the next
+    # task) onto that fresh boot, silently overriding it. Not needed on
+    # the skip path above: nothing on the board changed, so whatever was
+    # last commanded is still consistent with what's actually running.
+    clear_pending_command(config.state_dir)
 
 
 def _install_python_dependencies_task() -> None:

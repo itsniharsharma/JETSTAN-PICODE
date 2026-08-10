@@ -177,6 +177,7 @@ def main(argv: list[str] | None = None) -> int:
         _ensure_dialout_group_membership()
         _ensure_venv(rollback)
         _install_package_into_venv()
+        _install_vehicle_software_into_venv()
         _write_supervisor(rollback)
         _ensure_config_dir(rollback)
         _ensure_env_file(rollback, args)
@@ -309,6 +310,53 @@ def _install_package_into_venv() -> None:
         [str(_venv_python()), "-m", "pip", "install", "--no-input", "--upgrade", spec],
         f"install {spec} into venv",
     )
+
+
+# Not a jetstan_agent dependency (see pyproject.toml's own comment on why
+# fastapi/numpy/onnxruntime belong to jetstan_ev_software, not this
+# package) - installed here, as a separate step, purely so it lands in
+# the same venv. message_router.py's _load_custom_handlers() imports
+# `software.handlers` in-process at startup; without this package present
+# there, every application-specific MQTT command (including
+# `software.available`) silently falls through to "Unknown command type"
+# regardless of which jetstan-agent version is running - that message
+# does not mean jetstan-agent is stale, it means this package is absent.
+_VEHICLE_SOFTWARE_PACKAGE_NAME = "jetstan_ev_software"
+
+
+def _install_vehicle_software_into_venv() -> None:
+    """Best-effort: a missing or not-yet-published vehicle-software
+    release must not block jetstan-agent itself from installing and
+    running - same "optional feature, don't fail the whole install over
+    it" reasoning as _ensure_dialout_group_membership. Installed
+    unpinned (whatever's latest): OTA updates afterward pin an exact
+    version via the `software.available` MQTT message
+    (software/handlers.py's own updater), so there is no meaningful
+    "current version" for a bootstrap install to target.
+    """
+    result = _run(
+        [
+            str(_venv_python()),
+            "-m",
+            "pip",
+            "install",
+            "--no-input",
+            "--upgrade",
+            _VEHICLE_SOFTWARE_PACKAGE_NAME,
+        ],
+        f"install {_VEHICLE_SOFTWARE_PACKAGE_NAME} into venv",
+        check=False,
+    )
+    if result.returncode != 0:
+        logger.warning(
+            "Could not install %s (%s) - vehicle-software OTA updates won't be "
+            "routed until this succeeds, either on a future reinstall or by "
+            "running it manually: %s -m pip install %s",
+            _VEHICLE_SOFTWARE_PACKAGE_NAME,
+            result.stderr.strip(),
+            _venv_python(),
+            _VEHICLE_SOFTWARE_PACKAGE_NAME,
+        )
 
 
 def _write_supervisor(rollback: _RollbackStack) -> None:

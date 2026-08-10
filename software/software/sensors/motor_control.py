@@ -56,6 +56,23 @@ def write_speed_command(state_dir: Path, speed_percent: int) -> MotorCommand:
     return command
 
 
+def clear_pending_command(state_dir: Path) -> None:
+    """Remove any pending motor-speed command.
+
+    Called after a genuine firmware flash (see
+    ``software/deployment/pipeline.py``'s ``_flash_arduino_task``): a real
+    flash resets the Arduino's RAM back to the freshly-compiled firmware's
+    own boot-default speed, so a command written before that flash (an
+    earlier dashboard session, a manual test) must not be replayed by
+    ``serial_telemetry.py``'s next connection onto the new firmware -
+    silently overriding its intended default within seconds of it taking
+    effect. A no-op if nothing was ever written - same "safe to call
+    unconditionally" contract every other state-file helper in this
+    project follows.
+    """
+    (state_dir / COMMAND_FILENAME).unlink(missing_ok=True)
+
+
 def read_pending_command(state_dir: Path) -> Optional[MotorCommand]:
     """Return the last-written command, or ``None`` if there isn't one yet."""
     path = state_dir / COMMAND_FILENAME

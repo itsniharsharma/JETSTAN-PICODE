@@ -38,10 +38,9 @@ const int RPWM_PIN = 5;
 const int LPWM_PIN = 6;
 
 // Duty cycle as a percent (0-100), scaled to analogWrite()'s 0-255 range.
-// 20% is the original fixed startup value this sketch always drove
-// before remote speed control existed - kept as the boot default so a
-// board with no Pi/dashboard attached yet still behaves the same way.
-int currentSpeedPercent = 20;
+// Boot default - the motor drives at this speed immediately on power-up,
+// with no Pi/dashboard/command required, until a CMD: overrides it.
+int currentSpeedPercent = 10;
 
 const int VOLTAGE_SENSOR_PIN = A0;
 // Default ratio for the common resistor-divider "voltage sensor module"
