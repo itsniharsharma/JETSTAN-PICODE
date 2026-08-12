@@ -19,7 +19,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Callable
 
-from jetstan_agent import system_checks
+from jetstan_agent import arduino_provision, system_checks
 from jetstan_agent._atomic_write import atomic_write
 from jetstan_agent.config import DEFAULT_PORT, DEFAULT_TOPIC_UPDATE
 from jetstan_agent.logger import configure_logging
@@ -175,6 +175,7 @@ def main(argv: list[str] | None = None) -> int:
         _print_diagnostics()
         _ensure_service_account(rollback)
         _ensure_dialout_group_membership()
+        _ensure_arduino_toolchain()
         _ensure_venv(rollback)
         _install_package_into_venv()
         _install_vehicle_software_into_venv()
@@ -283,6 +284,43 @@ def _ensure_dialout_group_membership() -> None:
     if not _group_exists(DIALOUT_GROUP):
         return
     _run(["usermod", "-aG", DIALOUT_GROUP, SERVICE_USER], "add service account to dialout group")
+
+
+def _ensure_arduino_toolchain() -> None:
+    """Provision avrdude + arduino-cli, root-level, once - see
+    arduino_provision.py's own docstring for exactly why this has to
+    live here (root, install-time) rather than in the unprivileged
+    runtime's own bootstrap_environment.
+
+    Best-effort, matching _install_vehicle_software_into_venv and
+    _ensure_dialout_group_membership just above: ARDUINO_ENABLED lives in
+    agent.env and can be turned on later, after a restart, with no
+    reinstall - a provisioning failure here (typically: no network at
+    install time) must not brick the install of the always-needed
+    OTA/MQTT agent itself. If Arduino support is ever enabled without
+    this having succeeded, the runtime's own validate_environment (see
+    software/deployment/bootstrap.py) is the real, hard gate - it fails
+    loudly and blocks firmware/telemetry until this is retried.
+    """
+    try:
+        arduino_provision.ensure_avrdude_installed()
+    except arduino_provision.ProvisionError as exc:
+        logger.warning(
+            "Could not provision avrdude automatically (%s) - Arduino support won't "
+            "work until this is resolved, either on a future reinstall or by running "
+            "'sudo apt install avrdude' manually.",
+            exc,
+        )
+
+    try:
+        arduino_provision.ensure_arduino_cli_installed()
+    except arduino_provision.ProvisionError as exc:
+        logger.warning(
+            "Could not provision arduino-cli automatically (%s) - Arduino support "
+            "won't work until this is resolved; see the 'Arduino toolchain' section "
+            "of INSTALL.md for a manual fallback.",
+            exc,
+        )
 
 
 def _venv_python() -> Path:

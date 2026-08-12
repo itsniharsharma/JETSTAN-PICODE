@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -87,4 +88,162 @@ def read_pending_command(state_dir: Path) -> Optional[MotorCommand]:
         )
     except (KeyError, TypeError, ValueError):
         logger.warning("Malformed motor command file at %s, ignoring.", path)
+        return None
+
+
+# ---- Bounded motor test IPC: `jetstan-ev test-motor` -> serial_telemetry.py ----
+#
+# A separate request/result pair from MotorCommand above, deliberately:
+# the old speed command is a fire-and-forget "set the duty cycle", one-way,
+# no response. A test request needs a *sequenced* exchange (ARM, then TEST,
+# then watch for SAFE - see serial_telemetry.py) and a result the CLI can
+# poll for, neither of which the old mechanism has any notion of. Both
+# still flow through the same single serial-owning thread, via the same
+# atomic-write state-file pattern - no new serial connection, no new
+# ownership.
+#
+# These bounds are convenience validation for a human typing a CLI
+# command - motor_test.ino enforces the same limits independently, in
+# firmware, and is the actual safety boundary. This exists only to fail
+# a typo fast and clearly, before it ever reaches the serial link.
+
+TEST_REQUEST_FILENAME = "motor_test_request.json"
+TEST_RESULT_FILENAME = "motor_test_result.json"
+MIN_TEST_TARGET_PERCENT = 1
+MAX_TEST_TARGET_PERCENT = 95
+MIN_TEST_DURATION_SECONDS = 1
+MAX_TEST_DURATION_SECONDS = 5
+
+
+@dataclass(frozen=True)
+class MotorTestRequest:
+    timestamp: float
+    target_percent: int
+    duration_seconds: int
+    # Exact identity for this one request, independent of timestamp
+    # precision/serialization - what a result is actually correlated
+    # against (see write_test_result/cli.py). Optional only for
+    # backward-compatible parsing of a request file written by an older
+    # build during a mid-upgrade window; write_test_request always sets
+    # a real one.
+    request_id: Optional[str] = None
+
+
+def write_test_request(
+    state_dir: Path, target_percent: int, duration_seconds: int
+) -> MotorTestRequest:
+    """Record a request to run the bounded, explicit motor test.
+
+    Raises :class:`ValueError` outside the allowed range - same
+    fail-fast-on-a-typo reasoning as :func:`write_speed_command`.
+    """
+    if not (MIN_TEST_TARGET_PERCENT <= target_percent <= MAX_TEST_TARGET_PERCENT):
+        raise ValueError(
+            f"target_percent must be between {MIN_TEST_TARGET_PERCENT} and "
+            f"{MAX_TEST_TARGET_PERCENT}, got {target_percent}."
+        )
+    if not (MIN_TEST_DURATION_SECONDS <= duration_seconds <= MAX_TEST_DURATION_SECONDS):
+        raise ValueError(
+            f"duration_seconds must be between {MIN_TEST_DURATION_SECONDS} and "
+            f"{MAX_TEST_DURATION_SECONDS}, got {duration_seconds}."
+        )
+    request = MotorTestRequest(
+        timestamp=time.time(),
+        target_percent=target_percent,
+        duration_seconds=duration_seconds,
+        request_id=uuid.uuid4().hex,
+    )
+    atomic_write(
+        state_dir / TEST_REQUEST_FILENAME,
+        json.dumps(
+            {
+                "timestamp": request.timestamp,
+                "target_percent": request.target_percent,
+                "duration_seconds": request.duration_seconds,
+                "request_id": request.request_id,
+            }
+        ),
+    )
+    return request
+
+
+def clear_pending_test_request(state_dir: Path) -> None:
+    """Remove a pending motor test request without acting on it.
+
+    Called when a request is found too stale to honor (see
+    ``serial_telemetry.py``'s ``_MAX_TEST_REQUEST_AGE_SECONDS``) - a
+    no-op if nothing was ever written, same "safe to call
+    unconditionally" contract as :func:`clear_pending_command`.
+    """
+    (state_dir / TEST_REQUEST_FILENAME).unlink(missing_ok=True)
+
+
+def read_pending_test_request(state_dir: Path) -> Optional[MotorTestRequest]:
+    """Return the last-written test request, or ``None`` if there isn't one."""
+    path = state_dir / TEST_REQUEST_FILENAME
+    try:
+        payload = json.loads(path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return None
+    try:
+        return MotorTestRequest(
+            timestamp=float(payload["timestamp"]),
+            target_percent=int(payload["target_percent"]),
+            duration_seconds=int(payload["duration_seconds"]),
+            request_id=payload.get("request_id"),
+        )
+    except (KeyError, TypeError, ValueError):
+        logger.warning("Malformed motor test request file at %s, ignoring.", path)
+        return None
+
+
+def write_test_result(
+    state_dir: Path,
+    *,
+    request_timestamp: float,
+    passed: bool,
+    final_state: str,
+    detail: str,
+    firmware_version: Optional[str] = None,
+    board: Optional[str] = None,
+    request_id: Optional[str] = None,
+    reason_code: Optional[str] = None,
+) -> None:
+    """Record the outcome of a completed (or failed/timed-out) test sequence.
+
+    ``firmware_version``/``board`` are only ever populated if the PONG
+    stage completed (see serial_telemetry.py's ``_TestSequence``) - a
+    request that fails before then (e.g. Arduino never responds) simply
+    reports neither, honestly, rather than a stale or guessed identity.
+
+    ``reason_code`` is only ever set on a failure - a short, fixed,
+    machine-checkable label (e.g. ``ARM_TIMEOUT``, ``TEST_REJECTED``; see
+    serial_telemetry.py's ``_classify_failure_reason``) so a caller (the
+    CLI, a future dashboard) can branch on *why* without parsing
+    ``detail``'s free-text sentence.
+    """
+    atomic_write(
+        state_dir / TEST_RESULT_FILENAME,
+        json.dumps(
+            {
+                "request_timestamp": request_timestamp,
+                "request_id": request_id,
+                "passed": passed,
+                "final_state": final_state,
+                "detail": detail,
+                "reason_code": reason_code,
+                "firmware_version": firmware_version,
+                "board": board,
+                "completed_at": time.time(),
+            }
+        ),
+    )
+
+
+def read_test_result(state_dir: Path) -> Optional[dict]:
+    """Return the last-written test result, or ``None`` if none exists yet."""
+    path = state_dir / TEST_RESULT_FILENAME
+    try:
+        return json.loads(path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
         return None

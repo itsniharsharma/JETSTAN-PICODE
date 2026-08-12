@@ -34,6 +34,17 @@ class RealSensorReading:
     timestamp: float
     pack_voltage_v: float
     pack_temp_c: float
+    # True: at least one CRC-validated DS18B20 reading has been obtained
+    # since the Arduino's last boot - pack_temp_c is a real measurement.
+    # False: it is still readPackTempC()'s own untouched startup default
+    # (25.0) - see motor_test.ino's header comment on "t_valid". None:
+    # unknown - either an older firmware build that predates this field,
+    # or a malformed/absent value; never silently coerced to True or
+    # False. pack_voltage_v carries no equivalent flag: this firmware
+    # build has no hardware signal to distinguish a genuine near-zero
+    # reading from a disconnected sensor (see motor_test.ino's own
+    # header comment) - a raw 0.0 there is inherently ambiguous.
+    pack_temp_valid: Optional[bool] = None
 
 
 def read_latest_telemetry(state_dir: Path) -> Optional[RealSensorReading]:
@@ -52,11 +63,13 @@ def read_latest_telemetry(state_dir: Path) -> Optional[RealSensorReading]:
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return None
 
+    raw_temp_valid = payload.get("pack_temp_valid")
     try:
         reading = RealSensorReading(
             timestamp=float(payload["timestamp"]),
             pack_voltage_v=float(payload["pack_voltage_v"]),
             pack_temp_c=float(payload["pack_temp_c"]),
+            pack_temp_valid=bool(raw_temp_valid) if raw_temp_valid is not None else None,
         )
     except (KeyError, TypeError, ValueError):
         logger.warning("Malformed telemetry state file at %s, ignoring.", path)

@@ -28,6 +28,8 @@ def _clear_arduino_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "ARDUINO_CLI_PATH",
         "ARDUINO_COMPILE_TIMEOUT_SECONDS",
         "ARDUINO_CLI_CONFIG_FILE",
+        "ARDUINO_CORE_VERSION",
+        "ARDUINO_CLI_MIN_VERSION",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -58,6 +60,21 @@ def test_from_env_defaults_to_disabled_with_sane_defaults(monkeypatch: pytest.Mo
     # Packaged sample sketch, resolved without needing SKETCH_DIR gymnastics.
     assert config.firmware_source.name == "motor_test"
     assert config.firmware_source.is_dir()
+    # No tested-against version has ever been recorded anywhere in this
+    # repository - unset by default rather than an invented pin.
+    assert config.core_version is None
+    assert config.cli_min_version is None
+
+
+def test_core_version_and_cli_min_version_are_configurable(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_arduino_env(monkeypatch)
+    monkeypatch.setenv("ARDUINO_CORE_VERSION", "1.8.6")
+    monkeypatch.setenv("ARDUINO_CLI_MIN_VERSION", "0.35.0")
+
+    config = ArduinoConfig.from_env()
+
+    assert config.core_version == "1.8.6"
+    assert config.cli_min_version == "0.35.0"
 
 
 def test_firmware_path_default_follows_custom_state_dir(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -186,6 +203,8 @@ def test_every_registered_board_profile_is_resolvable() -> None:
             arduino_cli_path="arduino-cli",
             arduino_cli_config_file=Path("/var/lib/jetstan/arduino-cli/arduino-cli.yaml"),
             compile_timeout_seconds=60,
+            core_version=None,
+            cli_min_version=None,
         )
         assert config.board_profile.mcu
         assert config.board_profile.fqbn.startswith("arduino:avr:")

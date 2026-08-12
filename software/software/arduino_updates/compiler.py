@@ -31,6 +31,11 @@ logger = logging.getLogger(__name__)
 
 _SOURCE_STATE_FILENAME = "arduino_source.version"
 _HASH_CHUNK_SIZE = 65536
+# The DAG's own per-task log line (dag.py) stays terse on purpose - this
+# is how long a summary is allowed to be before it's truncated there.
+# The full, untruncated arduino-cli output is always logged in full
+# separately (see the `result.returncode != 0` branch below), never lost.
+_ERROR_SUMMARY_MAX_CHARS = 300
 
 
 @dataclass(frozen=True)
@@ -74,6 +79,23 @@ def compile_sketch(config: ArduinoConfig) -> CompileResult:
     still exists. Raises :class:`CompileError` if ``arduino-cli`` isn't
     on PATH, the compile itself fails, or it times out.
     """
+    # Safe to log in full: nothing on ArduinoConfig is a credential (MQTT
+    # auth lives in a separate config class entirely - see config.py).
+    # Logged unconditionally, before any check that might raise, so a
+    # failure at any step still leaves the resolved configuration visible
+    # in the journal, not just the error itself.
+    logger.info(
+        "Arduino config: enabled=%s board=%s port=%s state_dir=%s firmware_source=%s "
+        "firmware_path=%s arduino_cli_path=%s",
+        config.enabled,
+        config.board,
+        config.port,
+        config.state_dir,
+        config.firmware_source,
+        config.firmware_path,
+        config.arduino_cli_path,
+    )
+
     if not config.firmware_source.is_dir():
         raise FirmwareNotFoundError(f"Arduino sketch source not found: {config.firmware_source}")
 
@@ -93,6 +115,7 @@ def compile_sketch(config: ArduinoConfig) -> CompileResult:
         return CompileResult(hex_path=config.firmware_path, skipped=True)
 
     arduino_cli = _require_arduino_cli(config.arduino_cli_path)
+    logger.info("Resolved arduino-cli executable: %s", arduino_cli)
     fqbn = config.board_profile.fqbn
 
     logger.info(
@@ -125,7 +148,7 @@ def compile_sketch(config: ArduinoConfig) -> CompileResult:
                 text=True,
                 timeout=config.compile_timeout_seconds,
                 check=False,
-                env=_build_subprocess_env(config),
+                env=build_subprocess_env(config),
             )
         except subprocess.TimeoutExpired as exc:
             raise CompileError(
@@ -133,7 +156,11 @@ def compile_sketch(config: ArduinoConfig) -> CompileResult:
             ) from exc
 
         if result.returncode != 0:
-            raise CompileError(f"arduino-cli compile failed: {result.stderr.strip()}")
+            # Full output, unabridged, always in the journal - separate
+            # from the exception message below, which dag.py folds into
+            # its own terse per-task summary line and must stay short.
+            logger.error("arduino-cli compile output:\n%s", result.stderr.strip())
+            raise CompileError(f"compilation failed: {_summarize(result.stderr)}")
 
         # arduino-cli names its output <sketch-folder-name>.ino.hex - matching
         # that exact name (rather than globbing "*.hex" and picking one) means
@@ -153,9 +180,13 @@ def compile_sketch(config: ArduinoConfig) -> CompileResult:
     return CompileResult(hex_path=config.firmware_path, skipped=False)
 
 
-def _build_subprocess_env(config: ArduinoConfig) -> dict[str, str]:
-    """Environment for the arduino-cli subprocess, with home-relative
+def build_subprocess_env(config: ArduinoConfig) -> dict[str, str]:
+    """Environment for an arduino-cli subprocess, with home-relative
     lookups pinned to a directory ``jetstan`` can actually write to.
+
+    Public (not ``_``-prefixed): shared with ``provisioner.py``, which
+    invokes arduino-cli's own ``core`` subcommands under the exact same
+    constraint this was written for - rather than a second, drifting copy.
 
     ``--config-file`` alone is not enough: beyond the settings it
     controls (``directories.data``/``user``/``downloads``), arduino-cli
@@ -177,6 +208,27 @@ def _build_subprocess_env(config: ArduinoConfig) -> dict[str, str]:
     env["XDG_CACHE_HOME"] = str(home / ".cache")
     env["XDG_CONFIG_HOME"] = str(home / ".config")
     return env
+
+
+def _summarize(stderr: str) -> str:
+    """A short, single-line summary for the DAG's own terse per-task log.
+
+    GCC-style (and arduino-cli's own) output typically leads with a
+    context line - ``sketch.ino: In function 'foo':`` - before the actual
+    ``sketch.ino:95:3: error: ...`` line; taking line one blindly would
+    surface the context, not the error. The first line actually
+    containing ``error:`` is what a human would look at first; everything
+    else is already visible in the full log this accompanies (see the
+    ``logger.error`` call right before this is used).
+    """
+    stripped = stderr.strip()
+    if not stripped:
+        return "arduino-cli exited non-zero with no output - see the full log above"
+    lines = stripped.splitlines()
+    summary_line = next((line for line in lines if "error:" in line), lines[0])
+    if len(summary_line) > _ERROR_SUMMARY_MAX_CHARS:
+        return summary_line[:_ERROR_SUMMARY_MAX_CHARS] + "... (see the full log above)"
+    return summary_line
 
 
 def _require_arduino_cli(configured_path: str) -> str:

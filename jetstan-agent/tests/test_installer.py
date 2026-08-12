@@ -47,6 +47,13 @@ def rig(tmp_path, mocker):
     mocker.patch.object(installer.shutil, "chown")
     mocker.patch.object(installer.time, "sleep")
 
+    # avrdude/arduino-cli provisioning touches apt/the network - mocked
+    # to a no-op success by default; test_installer_arduino_toolchain.py
+    # (via direct calls to _ensure_arduino_toolchain) covers its actual
+    # behavior, including failure handling.
+    mocker.patch.object(installer.arduino_provision, "ensure_avrdude_installed")
+    mocker.patch.object(installer.arduino_provision, "ensure_arduino_cli_installed")
+
     # No pre-existing system account, by default.
     user_exists = mocker.patch.object(installer, "_user_exists", return_value=False)
     group_exists = mocker.patch.object(installer, "_group_exists", return_value=False)
@@ -354,6 +361,41 @@ def test_missing_root_fails_before_touching_anything(rig) -> None:
 
     assert result == 1
     assert not installer.ENV_FILE.exists()
+
+
+def test_fresh_install_provisions_avrdude_and_arduino_cli(rig) -> None:
+    installer.main([])
+
+    installer.arduino_provision.ensure_avrdude_installed.assert_called_once_with()
+    installer.arduino_provision.ensure_arduino_cli_installed.assert_called_once_with()
+
+
+def test_avrdude_provisioning_failure_does_not_fail_the_whole_install(rig, caplog) -> None:
+    """Best-effort, same as vehicle-software install: ARDUINO_ENABLED can
+    be turned on later without a reinstall, so a provisioning failure
+    here (typically no network at install time) must not block the
+    always-needed OTA/MQTT agent from installing and running."""
+    installer.arduino_provision.ensure_avrdude_installed.side_effect = (
+        installer.arduino_provision.ProvisionError("network unreachable")
+    )
+
+    result = installer.main([])
+
+    assert result == 0
+    assert "Could not provision avrdude automatically" in caplog.text
+    assert "network unreachable" in caplog.text
+
+
+def test_arduino_cli_provisioning_failure_does_not_fail_the_whole_install(rig, caplog) -> None:
+    installer.arduino_provision.ensure_arduino_cli_installed.side_effect = (
+        installer.arduino_provision.ProvisionError("checksum mismatch")
+    )
+
+    result = installer.main([])
+
+    assert result == 0
+    assert "Could not provision arduino-cli automatically" in caplog.text
+    assert "checksum mismatch" in caplog.text
 
 
 def test_rollback_stack_unwinds_in_reverse_order_and_survives_errors() -> None:

@@ -41,6 +41,8 @@ _ENV_FIRMWARE_SOURCE = "ARDUINO_FIRMWARE_SOURCE"
 _ENV_ARDUINO_CLI_PATH = "ARDUINO_CLI_PATH"
 _ENV_COMPILE_TIMEOUT_SECONDS = "ARDUINO_COMPILE_TIMEOUT_SECONDS"
 _ENV_ARDUINO_CLI_CONFIG_FILE = "ARDUINO_CLI_CONFIG_FILE"
+_ENV_CORE_VERSION = "ARDUINO_CORE_VERSION"
+_ENV_CLI_MIN_VERSION = "ARDUINO_CLI_MIN_VERSION"
 
 DEFAULT_ENABLED = False
 DEFAULT_BOARD = "uno"
@@ -134,6 +136,13 @@ class ArduinoConfig:
     arduino_cli_path: str
     arduino_cli_config_file: Path
     compile_timeout_seconds: int
+    # Both unset (None) by default, deliberately: no tested-against
+    # version has ever been recorded anywhere in this repository, and
+    # inventing one here would be a made-up pin, not a real one. Set
+    # explicitly once a real minimum/pin is actually known (see
+    # provisioner.py, which only enforces these when configured).
+    core_version: str | None
+    cli_min_version: str | None
 
     @property
     def board_profile(self) -> BoardProfile:
@@ -181,6 +190,8 @@ class ArduinoConfig:
             compile_timeout_seconds=int(
                 os.environ.get(_ENV_COMPILE_TIMEOUT_SECONDS, DEFAULT_COMPILE_TIMEOUT_SECONDS)
             ),
+            core_version=os.environ.get(_ENV_CORE_VERSION) or None,
+            cli_min_version=os.environ.get(_ENV_CLI_MIN_VERSION) or None,
         )
 
 

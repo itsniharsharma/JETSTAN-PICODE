@@ -153,28 +153,49 @@ This runs through `software/deployment/`, a small generic dependency-DAG
 task runner (see below) — `jetstan_agent` itself has no idea this is
 "Arduino," it just asks "does `software/` have a deployment pipeline to
 run?", the same way it already asks whether `software/` has custom MQTT
-commands. Today's pipeline is two tasks
-(`compile_arduino_firmware` -> `flash_arduino_firmware`); a future board
-(e.g. a custom PCB) means registering more tasks in
-`software/deployment/pipeline.py`, not touching the OTA plumbing again.
+commands. Today's pipeline is five tasks
+(`bootstrap_environment` -> `validate_environment` ->
+`compile_arduino_firmware` -> `verify_or_flash_arduino` ->
+`start_serial_telemetry`); a future board (e.g. a custom PCB) means
+registering more tasks in `software/deployment/pipeline.py`, not
+touching the OTA plumbing again. `bootstrap_environment` and
+`validate_environment` are both `critical=True`: a half-provisioned host
+(missing Arduino core, no serial permissions, an unwritable state
+directory, ...) is caught and stops the DAG before any firmware
+compile/flash/telemetry ever runs — see `bootstrap.py`.
 
-### One-time host setup vs. every-push automation
+### Privileged installer vs. unprivileged runtime
 
-This is the important split to understand:
+This is the important split to understand — two layers, not one:
 
-- **One-time, human-run over SSH** (per Pi, ever): install `avrdude` and
-  `arduino-cli`, and grant the service account USB-serial access. The OTA
-  pipeline **deliberately never automates this** — letting a remote MQTT
-  message trigger `apt install`/system-tool installation would mean
-  anyone who can publish to the topic gets root-equivalent code execution
-  on the Pi, which defeats the entire point of running the agent as an
-  unprivileged, capability-stripped systemd service. See
-  [INSTALL.md](jetstan-agent/INSTALL.md) for the exact one-time commands.
-- **Every push, fully automatic**: with those tools already present, the
-  already-unprivileged agent can compile and flash on its own — no new
-  privilege needed, just running tools that already exist against paths
-  it already has write access to (`/var/lib/jetstan`, via the systemd
-  unit's `StateDirectory=`).
+- **`jetstan-agent-install` (root, one-time, per Pi)**: creates the
+  `jetstan` system account, grants it `dialout` group membership, sets
+  up the systemd service — **and now also provisions `avrdude` and
+  `arduino-cli`** (via `apt` and a pinned, checksum-verified download
+  respectively — see `jetstan_agent/arduino_provision.py`, and
+  [INSTALL.md](jetstan-agent/INSTALL.md#arduino-firmware-updates-optional)
+  for exactly how). This is the *only* place anything in this project
+  ever installs root-level system tooling — never the OTA-triggered
+  runtime process, which has no path to root at all
+  (`NoNewPrivileges=true`, empty `CapabilityBoundingSet=` in the systemd
+  unit). Letting a remote MQTT message trigger `apt install`/system-tool
+  installation would mean anyone who can publish to the topic gets
+  root-equivalent code execution on the Pi — this boundary is what
+  prevents that, and it is not weakened by automating provisioning: the
+  automation moved into the same already-root, already-human-invoked
+  installer run, not into the unprivileged runtime.
+- **`bootstrap_environment`/`validate_environment` (unprivileged, every
+  restart)**: with `avrdude`/`arduino-cli` already present (from the
+  installer, or an earlier boot), the already-unprivileged agent
+  reconciles what it *is* allowed to — its own pyserial dependency and
+  the Arduino core — and then strictly validates the whole environment
+  before compiling/flashing anything. No new privilege needed either
+  way: only paths the systemd unit already grants write access to
+  (`/var/lib/jetstan`, via `StateDirectory=`).
+
+A fresh Pi only ever needs the one `sudo jetstan-agent-install` command
+— no further manual dependency installation, no SSH round-trip to
+`apt install`/`chmod`/`chown`/`usermod` anything, before or after.
 
 ### Configuration
 
@@ -245,10 +266,12 @@ this repo's one-file-one-concern style:
   mismatch into a `VerificationError`.
 - **`__init__.py`** — `check_and_flash()` (raises on failure) and
   `sync_firmware_safe()` (never raises).
-- **`sample_firmware/motor_test/`** — a minimal sketch (drives a motor
-  driver's RPWM/LPWM pins at ~20% duty cycle from boot, nothing else)
-  for validating the compile -> flash -> verify pipeline end-to-end
-  without needing real application firmware yet.
+- **`sample_firmware/motor_test/`** — a minimal sketch implementing a
+  `SAFE -> ARMED -> RUNNING` safety state machine: the motor is at 0% in
+  every state except `RUNNING`, which only a bounded, explicit
+  `TEST:<percent>:<seconds>` command received while `ARMED` can ever
+  reach (see "Motor safety, testing, and telemetry validity" below).
+  Booting, being flashed, or being armed alone never spins the motor.
 
 `software/deployment/` (generic — knows nothing about Arduino):
 
@@ -257,11 +280,84 @@ this repo's one-file-one-concern style:
   detection before anything runs, per-task failure isolation (a
   `critical=True` task's failure skips everything downstream of it; a
   bug in one task never crashes the runner).
+- **`bootstrap.py`** — `bootstrap_environment()` (installs/prepares what
+  this unprivileged process is actually allowed to: pyserial, the
+  Arduino core, the state directory) and `validate_environment()`
+  (checks-only: Python version, arduino-cli/avrdude/core, `dialout`
+  group membership, state dir writability) — the DAG's true root.
 - **`pipeline.py`** — this project's concrete graph:
-  `compile_arduino_firmware` -> `flash_arduino_firmware`. A future board
-  gets its own tasks registered here.
+  `bootstrap_environment` -> `validate_environment` ->
+  `compile_arduino_firmware` -> `verify_or_flash_arduino` ->
+  `start_serial_telemetry`. A future board gets its own tasks registered
+  here.
 - **`__init__.py`** — `run_deployment_dag()`, never raises — what
   `jetstan_agent/cli.py` actually calls before starting the MQTT loop.
+
+### Motor safety, testing, and telemetry validity
+
+**Safety state machine** (`motor_test.ino`): `BOOT -> SAFE` always,
+unconditionally. `SAFE -> ARMED` on `ARM`. `ARMED -> RUNNING` only on a
+valid, in-bounds `TEST:<percent>:<seconds>`. Any of duration expiry,
+`STOP`, `DISARM`, or a host-communication timeout forces back to `SAFE`.
+Nothing in this codebase — no DAG task, no MQTT/OTA handler, no
+bootstrap/validation step — ever sends `ARM` or `TEST` automatically;
+the only origin is a human running `jetstan-ev test-motor` (below).
+
+**Running the bounded test**:
+
+```bash
+jetstan-ev test-motor --target 10 --duration 5
+```
+
+This only ever writes a request file — `serial_telemetry.py` (the sole
+owner of the serial connection) is what actually sequences
+`PING -> ARM -> TEST -> SAFE` and reports the result. Expect log lines
+shaped like:
+
+```
+Motor test requested: 10% for 5s (request_id=...)
+Request accepted - querying Arduino identity.
+Arduino identity: firmware=0.1.0 board=uno
+Sending ARM
+Arduino state: ARMED
+Sending TEST:10:5
+Arduino state: RUNNING
+Arduino state: SAFE
+Motor test completed: PASS (10% for 5s).
+```
+
+A failure reports a specific, fixed `reason_code` (not just "FAIL") so
+you can tell *where* it broke: `ARDUINO_NOT_RESPONDING` (no `PONG` —
+check the USB connection/port), `ARM_TIMEOUT`/`TEST_TIMEOUT` (Arduino
+went quiet mid-sequence), `TEST_REJECTED`/`UNEXPECTED_STATE` (Arduino
+reported a different state than expected — check firmware version and
+`MAX_TEST_PERCENT`/`MAX_TEST_DURATION_S`), `STOP_CONFIRM_TIMEOUT`
+(never reported back to `SAFE`). If it reaches `RUNNING` in the logs but
+the shaft doesn't turn, the problem is below this software's state
+machine entirely — PWM output, motor driver, or the motor/power wiring.
+
+**A persisted request is never itself authorization**: `motor_test_request.json`
+is discarded unconditionally the moment `serial_telemetry.py`'s
+connection (re)opens — covering a full reboot, an OTA-triggered restart,
+or even a mid-operation serial reconnect — before it's ever inspected,
+plus a defense-in-depth 30-second age check for anything that somehow
+arrives mid-session already stale. A command from a previous session can
+never unexpectedly start the motor.
+
+**Telemetry validity** — `latest_telemetry.json` now includes
+`pack_temp_valid`: `true` once the DS18B20 has produced at least one
+CRC-validated reading since the Arduino's last boot, `false` if
+`pack_temp_c` is still `readPackTempC()`'s untouched startup default
+(`25.0`) and not a real measurement, `null`/absent for an older firmware
+build that predates this field. `pack_voltage_v` carries **no** such
+flag — this firmware build has no hardware signal (e.g. a
+sensor-presence line) to distinguish a genuine near-zero reading from a
+disconnected sensor, so a raw `0.0` there is inherently ambiguous; don't
+treat it as a confirmed physical measurement without independent
+verification (a multimeter). Telemetry parsing and the ARM/TEST state
+machine are fully separate code paths in `serial_telemetry.py`'s read
+loop — a `TLM:` line, valid or not, is never seen by the sequencing logic
+and can never itself gate or trigger a motor state transition.
 
 ## Install locally (editable)
 

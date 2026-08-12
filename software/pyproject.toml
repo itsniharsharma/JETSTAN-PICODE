@@ -4,9 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jetstan_ev_software"
-version = "0.0.6"
-description = "Jetstan vehicle software - the OTA-deployable application payload that runs on the vehicle's Raspberry Pi (import package: software)."
+version = "0.1.7"
+description = "The vehicle software payload for Jetstan electric vehicles - independently versioned from jetstan-agent (OTA delivery) and jetstan-cli (deploy tool)."
+readme = "README.md"
 requires-python = ">=3.11"
+keywords = ["ev", "vehicle-software", "ota", "automotive", "raspberry-pi"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: System :: Hardware",
+]
 dependencies = [
     "python-dotenv==1.2.2",
     "fastapi==0.140.7",
@@ -16,11 +26,24 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Deliberately NOT in the unconditional `dependencies` list above: only
+# devices that actually set ARDUINO_ENABLED=true ever need pyserial (see
+# deployment/dependencies.py's own docstring) - a device with no Arduino
+# attached should never be forced to carry it. Declared here anyway so
+# pyproject.toml stays the single authoritative source for the exact
+# version pin; test_deployment_dependencies.py asserts this string and
+# dependencies.py's own PYSERIAL_REQUIREMENT never drift apart.
+arduino = [
+    "pyserial==3.5",
+]
 dev = [
     "pytest>=8.0.0",
     "pytest-mock>=3.14.0",
     "httpx>=0.28.0",
 ]
+
+[project.scripts]
+jetstan-ev = "software.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["software*"]

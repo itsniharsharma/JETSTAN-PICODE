@@ -2,18 +2,21 @@
 serial and publishes it to the shared state file
 ``software.sensors.telemetry_store`` reads back - and, in the other
 direction, forwards pending motor speed commands
-(``software.sensors.motor_control``) from the dashboard to the Arduino
-on the same connection.
+(``software.sensors.motor_control``) from the dashboard to the Arduino,
+and sequences the bounded, explicit motor test (``jetstan-ev
+test-motor``) through ARM -> TEST -> SAFE - all on the same connection.
 
 Started by ``software/deployment/pipeline.py``'s ``start_serial_telemetry``
-task, only after ``flash_arduino_firmware`` has completed - avrdude needs
+task, only after ``verify_or_flash_arduino`` has completed - avrdude needs
 exclusive access to the port while flashing, so this must never hold it
 open before that's done.
 
 One thread owns the connection for both directions deliberately: pyserial
 isn't guaranteed safe for concurrent access from multiple threads, and a
 single owner also means there's exactly one place that can ever write to
-the Arduino, never two racing to send different commands.
+the Arduino, never two racing to send different commands. The motor-test
+sequence below is driven from inside this same loop for exactly that
+reason - it never opens a second connection.
 
 Deliberately never raises out of the background thread it starts: a
 disconnected sensor, a bad line, or a missing ``pyserial`` install must
@@ -28,10 +31,17 @@ import json
 import logging
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from software.arduino_updates.state_store import atomic_write
-from software.sensors.motor_control import read_pending_command
+from software.sensors.motor_control import (
+    MotorTestRequest,
+    clear_pending_test_request,
+    read_pending_command,
+    read_pending_test_request,
+    write_test_result,
+)
 
 try:
     import serial  # type: ignore[import-untyped]
@@ -42,9 +52,63 @@ logger = logging.getLogger(__name__)
 
 TELEMETRY_FILENAME = "latest_telemetry.json"
 _TELEMETRY_PREFIX = "TLM:"
+_STATE_PREFIX = "STATE:"
+_PONG_PREFIX = "PONG:"
 _COMMAND_PREFIX = "CMD:"
 _RECONNECT_DELAY_SECONDS = 5.0
 _READ_TIMEOUT_SECONDS = 2.0
+
+# A motor test request is only ever meant to be consumed within one CLI
+# invocation's own wait window (cli.py's _CLI_TIMEOUT_SECONDS, 20s) - if
+# it's still sitting on disk any later than that, the CLI that wrote it
+# has already given up and reported FAIL on its own. Without this bound,
+# a request file surviving a reboot (this thread's own
+# last_seen_test_request_at always resets to 0.0 on every fresh start -
+# see _read_and_publish_forever) would otherwise be replayed as if it
+# were freshly issued, silently arming and spinning the motor on boot.
+# Set comfortably above the CLI's own timeout, never below it - a
+# command existing on disk is never, by itself, authorization to act on
+# it; see motor_control.py's module docstring.
+_MAX_TEST_REQUEST_AGE_SECONDS = 30.0
+
+# Motor-test sequencing timeouts. Generous relative to a single USB-serial
+# round trip, but each one bounds how long the CLI can be left waiting
+# for a stage that's never going to arrive (Arduino unplugged mid-test,
+# firmware rejected the request, etc.) - see _tick_test_sequence.
+_PONG_TIMEOUT_SECONDS = 2.0
+_ARM_CONFIRM_TIMEOUT_SECONDS = 2.0
+_TEST_CONFIRM_TIMEOUT_SECONDS = 2.0
+_STOP_CONFIRM_MARGIN_SECONDS = 3.0  # added on top of the requested duration
+# Sent periodically while a sequence is outstanding, both to make
+# progress (poll for STATE) and to keep motor_test.ino's own
+# HOST_TIMEOUT_MS watchdog satisfied - see that file's header comment on
+# why this must stay comfortably below it.
+_HEARTBEAT_INTERVAL_SECONDS = 1.0
+
+
+@dataclass
+class _TestSequence:
+    """In-progress bounded motor test - local to one connection's
+    read loop, never touches the serial port from anywhere else."""
+
+    request: MotorTestRequest
+    stage: str  # "awaiting_pong" -> "awaiting_armed" -> "awaiting_running" -> "awaiting_stopped"
+    deadline: float
+    last_heartbeat: float = 0.0
+    firmware_version: str | None = None
+    board: str | None = None
+
+
+# Fixed, machine-checkable labels for why a test sequence failed - see
+# _classify_failure_reason. A caller (the CLI, a future dashboard) can
+# branch on these without parsing detail's free-text sentence.
+FAILURE_ARDUINO_NOT_RESPONDING = "ARDUINO_NOT_RESPONDING"
+FAILURE_ARM_TIMEOUT = "ARM_TIMEOUT"
+FAILURE_TEST_TIMEOUT = "TEST_TIMEOUT"
+FAILURE_TEST_REJECTED = "TEST_REJECTED"
+FAILURE_STOP_CONFIRM_TIMEOUT = "STOP_CONFIRM_TIMEOUT"
+FAILURE_UNEXPECTED_STATE = "UNEXPECTED_STATE"
+FAILURE_UNKNOWN = "UNKNOWN"
 
 
 def start_serial_telemetry(port: str, baud: int, state_dir: Path) -> None:
@@ -53,13 +117,13 @@ def start_serial_telemetry(port: str, baud: int, state_dir: Path) -> None:
 
     No-ops (logs and returns) if ``pyserial`` isn't importable - callers
     are expected to run ``dependencies.ensure_pyserial_installed()``
-    first (see the ``install_python_dependencies`` DAG task), but a
+    first (see the ``bootstrap_environment`` DAG task), but a
     missing library here must degrade gracefully, not crash startup.
     """
     if serial is None:
         logger.error(
             "pyserial is not installed; real sensor telemetry unavailable "
-            "(the install_python_dependencies DAG task should have installed "
+            "(the bootstrap_environment DAG task should have installed "
             "it - check its logs)."
         )
         return
@@ -86,6 +150,11 @@ def _run_forever(port: str, baud: int, state_dir: Path) -> None:
 def _read_and_publish_forever(port: str, baud: int, state_dir: Path) -> None:
     target_path = state_dir / TELEMETRY_FILENAME
     last_forwarded_command_at = 0.0
+    last_seen_test_request_at = 0.0
+    active_test: _TestSequence | None = None
+
+    _invalidate_pre_existing_test_request(state_dir)
+
     with serial.Serial(port, baud, timeout=_READ_TIMEOUT_SECONDS) as connection:
         while True:
             raw_line = connection.readline()
@@ -93,6 +162,10 @@ def _read_and_publish_forever(port: str, baud: int, state_dir: Path) -> None:
                 reading = _parse_line(raw_line)
                 if reading is not None:
                     atomic_write(target_path, json.dumps(reading))
+                else:
+                    active_test = _handle_non_telemetry_line(
+                        connection, state_dir, active_test, raw_line
+                    )
 
             # Checked every loop iteration (at most every _READ_TIMEOUT_SECONDS,
             # since readline() above blocks up to that long when the Arduino's
@@ -101,6 +174,13 @@ def _read_and_publish_forever(port: str, baud: int, state_dir: Path) -> None:
             last_forwarded_command_at = _forward_pending_motor_command(
                 connection, state_dir, last_forwarded_command_at
             )
+
+            if active_test is None:
+                active_test, last_seen_test_request_at = _start_test_if_requested(
+                    connection, state_dir, last_seen_test_request_at
+                )
+            else:
+                active_test = _tick_test_sequence(connection, state_dir, active_test)
 
 
 def _forward_pending_motor_command(
@@ -129,7 +209,244 @@ def _parse_line(raw_line: bytes) -> dict | None:
             "timestamp": time.time(),
             "pack_voltage_v": float(payload["v"]),
             "pack_temp_c": float(payload["t"]),
+            # Absent entirely on an older, not-yet-updated firmware build
+            # (a transitional flash window) - None means "unknown
+            # validity", never silently treated as either true or false;
+            # see telemetry_store.py's own RealSensorReading docstring.
+            "pack_temp_valid": payload.get("t_valid"),
         }
     except (json.JSONDecodeError, KeyError, TypeError, ValueError):
         logger.warning("Malformed telemetry line, ignoring: %r", text)
         return None
+
+
+# ---- Bounded motor test sequencing ----
+#
+# Drives motor_test.ino's own state machine (see that file's header
+# comment) through exactly the path it expects: PING (confirm identity)
+# -> ARM -> TEST:<percent>:<seconds> -> wait for SAFE. Every stage has
+# its own deadline; anything unexpected - a rejection, a timeout, a
+# disconnect - writes a FAIL result and gives up on this request. There
+# is never more than one sequence active at a time.
+
+
+def _parse_state_line(text: str) -> tuple[str, int] | None:
+    if not text.startswith(_STATE_PREFIX):
+        return None
+    parts = text[len(_STATE_PREFIX):].split(":")
+    if len(parts) != 2 or parts[0] not in ("SAFE", "ARMED", "RUNNING"):
+        return None
+    try:
+        return parts[0], int(parts[1])
+    except ValueError:
+        return None
+
+
+def _parse_pong_line(text: str) -> tuple[str, str] | None:
+    if not text.startswith(_PONG_PREFIX):
+        return None
+    parts = text[len(_PONG_PREFIX):].split(":")
+    if len(parts) != 2:
+        return None
+    return parts[0], parts[1]
+
+
+def _handle_non_telemetry_line(
+    connection: "serial.Serial",
+    state_dir: Path,
+    active_test: "_TestSequence | None",
+    raw_line: bytes,
+) -> "_TestSequence | None":
+    if active_test is None:
+        return None
+
+    try:
+        text = raw_line.decode("utf-8", errors="ignore").strip()
+    except Exception:  # noqa: BLE001
+        return active_test
+
+    if active_test.stage == "awaiting_pong":
+        pong = _parse_pong_line(text)
+        if pong is None:
+            return active_test  # not the line we're waiting for - keep waiting
+        firmware_version, board = pong
+        logger.info("Arduino identity: firmware=%s board=%s", firmware_version, board)
+        active_test.firmware_version = firmware_version
+        active_test.board = board
+        logger.info("Sending ARM")
+        connection.write(b"ARM\n")
+        active_test.stage = "awaiting_armed"
+        active_test.deadline = time.time() + _ARM_CONFIRM_TIMEOUT_SECONDS
+        return active_test
+
+    state = _parse_state_line(text)
+    if state is None:
+        return active_test  # unrelated line (or noise) - keep waiting
+    state_name, _percent = state
+
+    if active_test.stage == "awaiting_armed":
+        if state_name == "ARMED":
+            logger.info("Arduino state: ARMED")
+            request = active_test.request
+            logger.info("Sending TEST:%d:%d", request.target_percent, request.duration_seconds)
+            connection.write(
+                f"TEST:{request.target_percent}:{request.duration_seconds}\n".encode("ascii")
+            )
+            active_test.stage = "awaiting_running"
+            active_test.deadline = time.time() + _TEST_CONFIRM_TIMEOUT_SECONDS
+            return active_test
+        return _fail_test(state_dir, active_test, f"expected ARMED, Arduino reported {state_name}")
+
+    if active_test.stage == "awaiting_running":
+        if state_name == "RUNNING":
+            logger.info("Arduino state: RUNNING")
+            active_test.stage = "awaiting_stopped"
+            active_test.deadline = (
+                time.time() + active_test.request.duration_seconds + _STOP_CONFIRM_MARGIN_SECONDS
+            )
+            return active_test
+        return _fail_test(
+            state_dir, active_test, f"TEST command rejected - Arduino reported {state_name}"
+        )
+
+    if active_test.stage == "awaiting_stopped":
+        if state_name == "SAFE":
+            return _pass_test(state_dir, active_test)
+        return active_test  # still running or an intermediate report - keep waiting for SAFE
+
+    return active_test
+
+
+def _invalidate_pre_existing_test_request(state_dir: Path) -> None:
+    """Unconditionally discard any motor test request already on disk
+    before this connection's read loop ever starts.
+
+    This is the real, structural fix for "a command must not survive a
+    reboot/reconnect" - not just the age check below. The age check
+    alone has a gap: a request written moments before a restart (an
+    OTA-triggered restart racing a manual test, say) would still be
+    *within* _MAX_TEST_REQUEST_AGE_SECONDS after the new process comes
+    up, and would otherwise be replayed as if freshly issued. A request
+    is only ever meant to be consumed by the exact serial session that
+    was running when it was written; any session boundary - a full
+    reboot, an agent restart, or even a mid-operation serial reconnect
+    (see _run_forever's own retry loop, which calls this again on every
+    reconnect too) - ends that session, so a command existing from
+    before it starts is never itself authorization to act on it (see
+    motor_control.py's own module docstring).
+    """
+    if read_pending_test_request(state_dir) is None:
+        return
+    logger.warning(
+        "Boot invalidation: discarding a motor test request found already on disk "
+        "at connection start - a command from a previous session is never automatic "
+        "authorization to run the motor."
+    )
+    clear_pending_test_request(state_dir)
+
+
+def _classify_failure_reason(stage: str, detail: str) -> str:
+    """Map a failed test sequence's (stage, detail) to a short, fixed,
+    machine-checkable label - see the FAILURE_* constants above."""
+    timed_out = "timed out" in detail
+    if stage == "awaiting_pong":
+        return FAILURE_ARDUINO_NOT_RESPONDING if timed_out else FAILURE_UNEXPECTED_STATE
+    if stage == "awaiting_armed":
+        return FAILURE_ARM_TIMEOUT if timed_out else FAILURE_UNEXPECTED_STATE
+    if stage == "awaiting_running":
+        return FAILURE_TEST_TIMEOUT if timed_out else FAILURE_TEST_REJECTED
+    if stage == "awaiting_stopped":
+        return FAILURE_STOP_CONFIRM_TIMEOUT if timed_out else FAILURE_UNEXPECTED_STATE
+    return FAILURE_UNKNOWN  # pragma: no cover - every real stage is covered above
+
+
+def _start_test_if_requested(
+    connection: "serial.Serial", state_dir: Path, last_seen_test_request_at: float
+) -> tuple["_TestSequence | None", float]:
+    request = read_pending_test_request(state_dir)
+    if request is None or request.timestamp <= last_seen_test_request_at:
+        return None, last_seen_test_request_at
+
+    age_seconds = time.time() - request.timestamp
+    if age_seconds > _MAX_TEST_REQUEST_AGE_SECONDS:
+        # Defense in depth alongside _invalidate_pre_existing_test_request
+        # above (which already handles the reboot/reconnect case) - this
+        # catches a request that somehow arrives mid-session but is
+        # already old (e.g. a large clock jump). A command existing on
+        # disk is never, by itself, authorization to act on it - see
+        # motor_control.py's own module docstring.
+        logger.warning(
+            "Ignoring stale motor test request (%.0fs old, max age %.0fs) - "
+            "a command left over from before this boot is never automatic "
+            "authorization to run the motor.",
+            age_seconds,
+            _MAX_TEST_REQUEST_AGE_SECONDS,
+        )
+        clear_pending_test_request(state_dir)
+        return None, request.timestamp
+
+    logger.info(
+        "Motor test requested: %d%% for %ds (request_id=%s)",
+        request.target_percent,
+        request.duration_seconds,
+        request.request_id,
+    )
+    logger.info("Request accepted - querying Arduino identity.")
+    connection.write(b"PING\n")
+    sequence = _TestSequence(
+        request=request,
+        stage="awaiting_pong",
+        deadline=time.time() + _PONG_TIMEOUT_SECONDS,
+    )
+    return sequence, request.timestamp
+
+
+def _tick_test_sequence(
+    connection: "serial.Serial", state_dir: Path, active_test: "_TestSequence"
+) -> "_TestSequence | None":
+    now = time.time()
+    if now >= active_test.deadline:
+        return _fail_test(state_dir, active_test, f"timed out waiting for stage '{active_test.stage}'")
+
+    if now - active_test.last_heartbeat >= _HEARTBEAT_INTERVAL_SECONDS:
+        connection.write(b"STATUS\n")
+        active_test.last_heartbeat = now
+
+    return active_test
+
+
+def _pass_test(state_dir: Path, active_test: "_TestSequence") -> None:
+    logger.info("Arduino state: SAFE")
+    logger.info(
+        "Motor test completed: PASS (%d%% for %ds).",
+        active_test.request.target_percent,
+        active_test.request.duration_seconds,
+    )
+    write_test_result(
+        state_dir,
+        request_timestamp=active_test.request.timestamp,
+        request_id=active_test.request.request_id,
+        passed=True,
+        final_state="SAFE",
+        detail="completed normally",
+        firmware_version=active_test.firmware_version,
+        board=active_test.board,
+    )
+    return None
+
+
+def _fail_test(state_dir: Path, active_test: "_TestSequence", detail: str) -> None:
+    reason_code = _classify_failure_reason(active_test.stage, detail)
+    logger.warning("Motor test FAILED: %s (%s)", detail, reason_code)
+    write_test_result(
+        state_dir,
+        request_timestamp=active_test.request.timestamp,
+        request_id=active_test.request.request_id,
+        passed=False,
+        final_state=active_test.stage,
+        detail=detail,
+        reason_code=reason_code,
+        firmware_version=active_test.firmware_version,
+        board=active_test.board,
+    )
+    return None

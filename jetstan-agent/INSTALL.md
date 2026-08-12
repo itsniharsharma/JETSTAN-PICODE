@@ -233,47 +233,87 @@ both dormant/unused unless you set `ARDUINO_ENABLED=true` in
 `agent.env`. See [README.md](../README.md#arduino-firmware-updates) for the
 full variable list and how the automatic compile-and-flash pipeline works.
 
-**One-time setup per Pi** — install the compiler and flasher. This is
-deliberately a manual, human-run step (not something the OTA pipeline
-ever does on its own — see [README.md](../README.md) for why):
+### Zero-touch: `jetstan-agent-install` provisions the whole toolchain
+
+`avrdude` and `arduino-cli` are provisioned **automatically, by the
+installer itself**, as part of the same one `sudo jetstan-agent-install`
+run described at the top of this file — no separate manual step, no
+`curl | sh`. Specifically (see `jetstan_agent/arduino_provision.py`):
+
+- **avrdude** is installed via `apt-get install avrdude` (root, one-time).
+- **arduino-cli** is installed by downloading a *pinned* release archive
+  directly from its GitHub Releases page, together with that release's
+  own published `_checksums.txt`, verifying the archive's SHA-256
+  against it, and only then extracting the single binary to
+  `/usr/local/bin/arduino-cli` — never a piped-to-shell installer script.
+  A checksum mismatch is a hard failure, not a warning.
+
+Both steps are **best-effort during install**: a failure (typically, no
+network reachable at install time) is logged clearly but does not fail
+the overall `jetstan-agent-install` run — the always-needed OTA/MQTT
+agent still installs and starts. If you enable `ARDUINO_ENABLED=true`
+later without these having succeeded, the runtime's own
+`validate_environment` step (see `software/deployment/bootstrap.py`)
+is the real, hard gate — it fails loudly, with a specific reason, and
+blocks firmware compile/flash/telemetry until it's resolved.
+
+To retry provisioning without a full reinstall:
+
+```bash
+sudo python3 -c "from jetstan_agent import arduino_provision as p; p.ensure_avrdude_installed(); p.ensure_arduino_cli_installed()"
+```
+
+(using the venv's own interpreter, e.g. `/opt/jetstan/venv/bin/python3`,
+so the installed `jetstan_agent` package is importable.)
+
+**AVR core install location** — the `jetstan` service account has no
+home directory (`useradd --no-create-home`), and `arduino-cli` (a Go
+binary) resolves several of its own paths (config file, build cache)
+straight from `$HOME`/XDG variables, which has nowhere valid to go for a
+homeless account. `jetstan-agent-install` already creates
+`/var/lib/jetstan` (via systemd's `StateDirectory=jetstan`); the
+runtime's own `bootstrap_environment` step points `arduino-cli` at
+`/var/lib/jetstan/arduino-cli/` for all of this automatically — no
+manual `mkdir`/`chown`/config-file authoring needed (this replaces what
+used to be a manual step here).
+
+**You do not need to run `arduino-cli core install arduino:avr`
+yourself.** Once `arduino-cli` and `avrdude` are present (installed
+automatically above, or manually — see the fallback below), the
+deployment DAG's `bootstrap_environment` task (see
+`software/deployment/bootstrap.py` and `arduino_updates/provisioner.py`)
+installs and verifies the `arduino:avr` core itself, automatically, on
+every startup — as the unprivileged `jetstan` user, no root involved.
+It's idempotent: already-correct is a fast no-op, and it never
+reinstalls on every OTA push, only when the core is genuinely missing or
+(if `ARDUINO_CORE_VERSION` is set in `agent.env`) at the wrong version.
+The network-dependent steps (fetching the index, downloading the core)
+are retried a bounded number of times with backoff — a transient outage
+recovers on its own; a host with no network at all fails the
+`bootstrap_environment` DAG task loudly rather than hanging.
+
+**What stays manual by design, even with automatic provisioning**: the
+*decision* to trust and run `apt`/a downloaded binary at all happens only
+during the root-privileged, human-invoked `jetstan-agent-install` run —
+never from the OTA-triggered, unprivileged `jetstan` process, which has
+no path to root and never attempts either install itself. This is the
+same security boundary as before; only *where* the automation lives
+changed (installer, not "a step INSTALL.md tells you to run by hand").
+
+### Manual fallback
+
+If automatic provisioning fails (no network at install time, an
+unsupported architecture, or you simply prefer to control it yourself):
 
 ```bash
 sudo apt install avrdude
 curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | sudo BINDIR=/usr/local/bin sh
 ```
 
-**Important — install the AVR core into a location the service can actually
-read.** The `jetstan` service account has no home directory
-(`useradd --no-create-home`), and `arduino-cli` (a Go binary) resolves
-several of its own paths — its config file, *and separately* things like
-its build cache — straight from `$HOME` or the XDG base-directory
-variables, independent of each other. None of that has anywhere valid to
-resolve to for a homeless account, and fails with `permission denied`.
-Give it an explicit, shared location instead — `jetstan-agent-install`
-must have already been run at least once so `/var/lib/jetstan` exists:
-
-```bash
-sudo mkdir -p /var/lib/jetstan/arduino-cli
-sudo tee /var/lib/jetstan/arduino-cli/arduino-cli.yaml > /dev/null <<'EOF'
-directories:
-  data: /var/lib/jetstan/arduino-cli/data
-  downloads: /var/lib/jetstan/arduino-cli/staging
-  user: /var/lib/jetstan/arduino-cli/user
-EOF
-sudo arduino-cli --config-file /var/lib/jetstan/arduino-cli/arduino-cli.yaml core install arduino:avr
-sudo chown -R jetstan:jetstan /var/lib/jetstan/arduino-cli
-```
-
-The agent is already configured to pass this same `--config-file` on every
-compile, *and* to run `arduino-cli` with `$HOME`/`$XDG_CACHE_HOME`/
-`$XDG_CONFIG_HOME` all pointed at this same directory (see
-`compiler.py`'s `_build_subprocess_env` and `ArduinoConfig.arduino_cli_config_file`
-/ `ARDUINO_CLI_CONFIG_FILE` if you ever need to point it elsewhere) — so
-as long as the core was installed into this exact location and `chown`ed
-to `jetstan` as shown above, no further configuration is needed.
-
-After this, every future push that changes the Arduino sketch compiles
-and flashes automatically — no further manual steps on the Pi.
+Everything downstream of that (AVR core provisioning, compiling,
+flashing) still happens automatically exactly as described above — this
+fallback only replaces the two binaries the installer otherwise fetches
+for you.
 
 ## Known limitation
 

@@ -1,7 +1,7 @@
 """Arduino firmware OTA updates: discover, flash, and verify over USB serial.
 
 :func:`check_and_flash` is what ``software/deployment/pipeline.py``'s
-``flash_arduino_firmware`` task calls - the DAG runner in
+``verify_or_flash_arduino`` task calls - the DAG runner in
 ``software/deployment/dag.py`` already provides the "never crash the
 caller" safety net, so the task itself uses the raising variant.
 :func:`sync_firmware_safe` is a standalone convenience wrapper with that
@@ -57,6 +57,17 @@ def check_and_flash(config: ArduinoConfig | None = None) -> ArduinoSyncResult:
     if not config.enabled:
         logger.debug("Arduino updates disabled (ARDUINO_ENABLED=false); skipping.")
         return ArduinoSyncResult(attempted=False, flashed=False, detail="disabled")
+
+    # Safe to log in full - nothing here is a credential (MQTT auth lives
+    # in a separate config class - see config.py).
+    logger.info(
+        "Arduino config: board=%s port=%s state_dir=%s firmware_path=%s avrdude_path=%s",
+        config.board,
+        config.port,
+        config.state_dir,
+        config.firmware_path,
+        config.avrdude_path,
+    )
 
     try:
         firmware = Firmware.load(config.firmware_path)

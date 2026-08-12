@@ -9,7 +9,7 @@ import pytest
 
 from software.arduino_updates.compiler import (
     SourceStateStore,
-    _build_subprocess_env,
+    build_subprocess_env,
     _fingerprint_source,
     compile_sketch,
 )
@@ -35,6 +35,8 @@ def _config(tmp_path, **overrides) -> ArduinoConfig:
         arduino_cli_path="arduino-cli",
         arduino_cli_config_file=tmp_path / "state" / "arduino-cli" / "arduino-cli.yaml",
         compile_timeout_seconds=60,
+        core_version=None,
+        cli_min_version=None,
     )
     values.update(overrides)
     return ArduinoConfig(**values)
@@ -215,6 +217,77 @@ def test_compile_uses_exact_expected_filename_when_extra_hex_files_present(
     assert result.hex_path.read_bytes() == b"correct-bytes"
 
 
+def test_compile_error_summarizes_multiline_stderr_to_first_line(tmp_path, mocker) -> None:
+    """The DAG's own per-task log line must stay short (see dag.py) - the
+    exception message is a one-line summary, not the whole compiler
+    output verbatim."""
+    config = _config(tmp_path)
+    _write_sketch(config.firmware_source)
+    multiline_stderr = (
+        "motor_test.ino: In function 'void handleTestCommand(const char*)':\n"
+        "motor_test.ino:210:3: error: 'strtol' was not declared in this scope\n"
+        "   (many more lines of compiler context would normally follow)\n"
+    )
+    mocker.patch(
+        "software.arduino_updates.compiler.subprocess.run",
+        return_value=_completed(1, multiline_stderr),
+    )
+
+    with pytest.raises(CompileError) as exc_info:
+        compile_sketch(config)
+
+    message = str(exc_info.value)
+    assert "strtol" in message
+    assert "many more lines" not in message  # only the first line, not the whole blob
+
+
+def test_compile_logs_full_stderr_separately_from_the_summary(tmp_path, mocker, caplog) -> None:
+    """Per your own requirement: the full detailed compiler output must
+    still be available in the log, even though the exception/DAG summary
+    is deliberately short."""
+    import logging
+
+    config = _config(tmp_path)
+    _write_sketch(config.firmware_source)
+    multiline_stderr = "line one: error: bad\nline two: note: context\nline three: note: more context\n"
+    mocker.patch(
+        "software.arduino_updates.compiler.subprocess.run",
+        return_value=_completed(1, multiline_stderr),
+    )
+
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(CompileError):
+            compile_sketch(config)
+
+    assert "line two: note: context" in caplog.text
+    assert "line three: note: more context" in caplog.text
+
+
+def test_compile_logs_resolved_configuration(tmp_path, mocker, caplog) -> None:
+    """Part of the diagnostic-visibility requirement: board/port/paths
+    must be visible in the log without needing to guess at runtime state -
+    and none of these are credentials (MQTT auth is a separate config
+    class), so logging them in full is safe."""
+    import logging
+
+    config = _config(tmp_path)
+    _write_sketch(config.firmware_source)
+    mocker.patch(
+        "software.arduino_updates.compiler.subprocess.run",
+        side_effect=lambda command, **kwargs: (
+            (Path(command[command.index("--output-dir") + 1]) / "sketch.ino.hex").write_bytes(b"x"),
+            _completed(0),
+        )[-1],
+    )
+
+    with caplog.at_level(logging.INFO):
+        compile_sketch(config)
+
+    assert "board=uno" in caplog.text
+    assert str(config.firmware_source) in caplog.text
+    assert "Resolved arduino-cli executable: /usr/bin/arduino-cli" in caplog.text
+
+
 def test_compile_raises_when_no_hex_produced(tmp_path, mocker) -> None:
     config = _config(tmp_path)
     _write_sketch(config.firmware_source)
@@ -226,14 +299,14 @@ def test_compile_raises_when_no_hex_produced(tmp_path, mocker) -> None:
         compile_sketch(config)
 
 
-def test_build_subprocess_env_overrides_home_but_keeps_rest_of_environment(
+def testbuild_subprocess_env_overrides_home_but_keeps_rest_of_environment(
     tmp_path, monkeypatch
 ) -> None:
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     monkeypatch.setenv("HOME", "/home/jetstan")
     config = _config(tmp_path)
 
-    env = _build_subprocess_env(config)
+    env = build_subprocess_env(config)
 
     home = config.arduino_cli_config_file.parent
     assert env["HOME"] == str(home)

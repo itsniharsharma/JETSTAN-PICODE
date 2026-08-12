@@ -1,13 +1,15 @@
 /*
  * motor_test.ino
  *
- * Firmware for the Jetstan vehicle's Arduino. Drives a motor driver's
- * RPWM/LPWM inputs (5 and 6), remotely adjustable from the Pi dashboard,
- * and reports the vehicle's real pack voltage and pack temperature over
- * serial once a second - all over the same USB-serial link already used
- * for OTA flashing.
+ * Firmware for the Jetstan vehicle's Arduino. Owns the deterministic,
+ * hardware-facing side of the Linux <-> Arduino boundary: a bounded,
+ * explicitly-armed motor test, plus pack voltage/temperature telemetry.
+ * The Raspberry Pi is never the real-time motor controller - it can
+ * only ask this firmware to run a bounded test, never command the
+ * motor directly.
  *
  * Wiring:
+ *   Motor driver: RPWM -> D5, LPWM -> D6.
  *   Voltage sensor: signal -> A0, GND -> GND, VCC -> 5V.
  *     NOT D0: on an Uno/Nano, D0 is the hardware RX0 pin, wired straight
  *     to the USB-serial chip that carries this sketch's telemetry output
@@ -21,14 +23,84 @@
  *     (e.g. a suspicious flat 0.00C is the classic symptom of a missing
  *     pull-up, not a code bug).
  *
- * Serial protocol, 115200 baud (matches ARDUINO_BAUD), newline-terminated
- * lines in both directions:
- *   Arduino -> Pi (once a second): TLM:{"v":12.34,"t":25.62}
- *     Read by software/sensors/serial_telemetry.py.
- *   Pi -> Arduino (whenever the dashboard's speed slider changes):
- *     CMD:{"speed":42}   (0-100, motor duty cycle percent)
- *     Written by software/sensors/serial_telemetry.py, on behalf of
- *     software/test/server.py's POST /motor/speed endpoint.
+ * ---- Safety state machine ----
+ *
+ *   BOOT -> SAFE                    (always, unconditionally - motor off)
+ *   SAFE -> ARMED                   (on ARM)
+ *   ARMED -> RUNNING                (on a valid, in-bounds TEST command)
+ *   RUNNING -> SAFE                 (duration expiry, STOP, DISARM,
+ *                                    invalid command, or host timeout)
+ *   ARMED -> SAFE                   (STOP, DISARM, or host timeout -
+ *                                    ARM alone must never leave the
+ *                                    motor able to spin unattended)
+ *
+ * The motor is at 0% in every state except RUNNING. Nothing about
+ * booting, being flashed, or being armed ever spins the motor - only an
+ * explicit, in-bounds TEST command received while ARMED does.
+ *
+ * ---- Serial protocol, 115200 baud (matches ARDUINO_BAUD) ----
+ *
+ * Newline-terminated ASCII lines in both directions - not JSON, not a
+ * binary framing: this project has no high-frequency real-time control
+ * need that would justify either, and this is a direct, minimal
+ * extension of the line-based framing this sketch already used.
+ *
+ *   Host -> Arduino:
+ *     PING                    -> PONG:<firmware_version>:<board>
+ *     STATUS                  -> STATE:<SAFE|ARMED|RUNNING>:<percent>
+ *     ARM                     -> STATE:ARMED:0 (no-op if already ARMED/RUNNING)
+ *     DISARM                  -> STATE:SAFE:0
+ *     TEST:<percent>:<seconds> -> STATE:RUNNING:<percent>, only while ARMED
+ *                                and only if 0 < percent <= MAX_TEST_PERCENT
+ *                                and 0 < seconds <= MAX_TEST_DURATION_S -
+ *                                otherwise ignored, state unchanged.
+ *     STOP                    -> STATE:SAFE:0, from any state
+ *
+ *   Arduino -> Host:
+ *     STATE:<SAFE|ARMED|RUNNING>:<percent>   on every state transition
+ *     PONG:<firmware_version>:<board>        reply to PING
+ *     TLM:{"v":12.34,"t":25.62,"t_valid":true}   once a second, unconditionally
+ *
+ * "v" (pack voltage) is a raw, unconditional ADC reading of the divider
+ * on VOLTAGE_SENSOR_PIN every single tick - this firmware build has no
+ * hardware signal (e.g. a sensor-presence line) to distinguish a
+ * genuine near-zero reading from a disconnected sensor, so it carries
+ * no validity flag; a flat 0.00 is ambiguous between those two causes
+ * and must be interpreted with that in mind.
+ *
+ * "t" (pack temperature) DOES carry a validity flag ("t_valid"), because
+ * the DS18B20 read already has one: readPackTempC() below only ever
+ * updates its cached value after a presence pulse AND a passing CRC-8
+ * check (see its own comment) - "t_valid":false means no such reading
+ * has EVER succeeded since this boot, and "t" is still lastGoodTempC's
+ * untouched startup default (25.0), not a real measurement. Once at
+ * least one real reading has succeeded, "t_valid" stays true even
+ * through later transient bus glitches (a stale-but-once-real cached
+ * value), matching readPackTempC()'s own "report the last good reading"
+ * behavior - this flag answers "has this sensor EVER produced a real
+ * reading", not "is this exact tick's reading fresh".
+ *
+ * A malformed or out-of-bounds command is ignored outright - it never
+ * raises an error frame, and it never changes state. Rejecting silently
+ * (rather than, say, clamping an out-of-range percent to the limit) is
+ * deliberate: a host that asked for something out of bounds has a bug
+ * worth surfacing as "nothing happened", not a silently-substituted
+ * value it never actually requested.
+ *
+ * MAX_TEST_PERCENT/MAX_TEST_DURATION_S are enforced here, in firmware -
+ * never trust the host (jetstan-cli's own --target/--duration validation
+ * is a convenience for a human typing a command, not the safety
+ * boundary; this is).
+ *
+ * HOST_TIMEOUT_MS: while ARMED or RUNNING, any received line (valid or
+ * not) counts as proof the host is still there. No line at all for
+ * longer than this forces SAFE - the Pi crashing, the USB cable
+ * disconnecting, or jetstan-agent hanging must never leave the motor
+ * spinning. Chosen well above the Linux-side heartbeat interval
+ * (serial_telemetry.py polls STATUS at least every few seconds while a
+ * test sequence is active) so ordinary scheduling jitter never trips it,
+ * while still being short enough to be a real, active safety cutoff
+ * rather than groundwork we're told about, not upheld by.
  */
 
 #include <stdlib.h>
@@ -36,11 +108,6 @@
 
 const int RPWM_PIN = 5;
 const int LPWM_PIN = 6;
-
-// Duty cycle as a percent (0-100), scaled to analogWrite()'s 0-255 range.
-// Boot default - the motor drives at this speed immediately on power-up,
-// with no Pi/dashboard/command required, until a CMD: overrides it.
-int currentSpeedPercent = 10;
 
 const int VOLTAGE_SENSOR_PIN = A0;
 // Default ratio for the common resistor-divider "voltage sensor module"
@@ -59,12 +126,50 @@ unsigned long lastTelemetryMs = 0;
 const uint8_t CMD_BUFFER_SIZE = 48;
 char cmdBuffer[CMD_BUFFER_SIZE];
 uint8_t cmdBufferLen = 0;
-const char CMD_PREFIX[] = "CMD:";
+
+// ---- Safety state machine ----
+
+enum SafetyState { STATE_SAFE, STATE_ARMED, STATE_RUNNING };
+SafetyState safetyState = STATE_SAFE;
+int currentSpeedPercent = 0;
+
+// Hard physical limits for this firmware build - this is a development/
+// bring-up test build, not the final production limit. Change these
+// deliberately, as their own reviewed code change, never by trusting a
+// host-supplied value beyond them.
+const int MAX_TEST_PERCENT = 95;
+const int MAX_TEST_DURATION_S = 5;
+const unsigned long HOST_TIMEOUT_MS = 3000;
+
+unsigned long lastHostTrafficMillis = 0;
+unsigned long testEndMillis = 0;
+
+const char FIRMWARE_VERSION[] = "0.1.0";
+const char BOARD_NAME[] = "uno";
+
+// ---- DS18B20 temperature cache/validity (declared here, not next to
+// readPackTempC() below, so loop()'s own use of tempEverValid - textually
+// earlier in this file - actually compiles: unlike functions, the
+// Arduino build doesn't auto-generate forward declarations for global
+// variables, only for functions) ----
+//
+// Cached so a transient bus glitch (no presence pulse, or a failed CRC)
+// on any one tick reports the last good reading instead of a wild or
+// silently-wrong value flowing all the way to the dashboard.
+float lastGoodTempC = 25.0;
+// False until the first-ever presence-pulse-and-CRC-passing read
+// succeeds. Distinguishes "lastGoodTempC is still its untouched startup
+// default, never a real measurement" from "this is a real, if possibly
+// slightly stale, cached reading" - see this file's header comment on
+// TLM's "t_valid" field. Deliberately never resets to false again once
+// true: a later transient glitch still reports a once-real cached value,
+// not a return to "never measured".
+bool tempEverValid = false;
 
 void setup() {
   pinMode(RPWM_PIN, OUTPUT);
   pinMode(LPWM_PIN, OUTPUT);
-  setMotorSpeedPercent(currentSpeedPercent);
+  enterSafe();  // boot default: SAFE, motor off - always, unconditionally
 
   Serial.begin(115200);
 }
@@ -73,6 +178,19 @@ void loop() {
   pollSerialCommands();
 
   unsigned long now = millis();
+
+  // Duration expiry - unsigned-wraparound-safe comparison (millis()
+  // wraps after ~49 days; this pattern is correct across that wrap).
+  if (safetyState == STATE_RUNNING && (long)(now - testEndMillis) >= 0) {
+    enterSafe();
+  }
+
+  // Host communication watchdog - see this file's own header comment.
+  if ((safetyState == STATE_ARMED || safetyState == STATE_RUNNING) &&
+      (now - lastHostTrafficMillis) > HOST_TIMEOUT_MS) {
+    enterSafe();
+  }
+
   if (now - lastTelemetryMs < TELEMETRY_INTERVAL_MS) {
     return;
   }
@@ -85,10 +203,12 @@ void loop() {
   Serial.print(voltage, 2);
   Serial.print(",\"t\":");
   Serial.print(temp, 2);
+  Serial.print(",\"t_valid\":");
+  Serial.print(tempEverValid ? "true" : "false");
   Serial.println("}");
 }
 
-// ---- Motor speed control ----
+// ---- Safety state transitions ----
 
 void setMotorSpeedPercent(int percent) {
   currentSpeedPercent = percent;
@@ -97,10 +217,42 @@ void setMotorSpeedPercent(int percent) {
   analogWrite(LPWM_PIN, 0);
 }
 
+void enterSafe() {
+  safetyState = STATE_SAFE;
+  setMotorSpeedPercent(0);
+  Serial.println("STATE:SAFE:0");
+}
+
+void enterArmed() {
+  safetyState = STATE_ARMED;
+  Serial.println("STATE:ARMED:0");
+}
+
+void enterRunning(int percent, int durationSeconds) {
+  safetyState = STATE_RUNNING;
+  testEndMillis = millis() + (unsigned long)durationSeconds * 1000UL;
+  setMotorSpeedPercent(percent);
+  Serial.print("STATE:RUNNING:");
+  Serial.println(percent);
+}
+
+void reportStatus() {
+  const char *name = "SAFE";
+  if (safetyState == STATE_ARMED) name = "ARMED";
+  if (safetyState == STATE_RUNNING) name = "RUNNING";
+  Serial.print("STATE:");
+  Serial.print(name);
+  Serial.print(":");
+  Serial.println(currentSpeedPercent);
+}
+
+// ---- Command protocol ----
+
 // Non-blocking: only ever consumes bytes already sitting in the UART's
 // receive buffer, one loop() iteration at a time - never waits on the
 // link the way Serial.readStringUntil() would, so this can't stall
-// telemetry (or, by extension, the DS18B20 conversion delay below).
+// telemetry (or, by extension, the DS18B20 conversion delay below) or
+// the safety checks in loop() above.
 void pollSerialCommands() {
   while (Serial.available() > 0) {
     char c = (char)Serial.read();
@@ -120,24 +272,71 @@ void pollSerialCommands() {
   }
 }
 
-void handleCommandLine(const char *line) {
-  if (strncmp(line, CMD_PREFIX, strlen(CMD_PREFIX)) != 0) {
-    return;  // not a command frame - ignore
+void handleTestCommand(const char *args) {
+  if (safetyState != STATE_ARMED) {
+    return;  // TEST is only ever valid from ARMED - reject, no state change
   }
-  int speed = extractSpeedPercent(line + strlen(CMD_PREFIX));
-  if (speed < 0 || speed > 100) {
-    return;  // unparsable or out of range - ignore, keep current speed
+
+  char *endPtr;
+  long percent = strtol(args, &endPtr, 10);
+  if (endPtr == args || *endPtr != ':') {
+    return;  // no digits, or no ':' separator - malformed
   }
-  setMotorSpeedPercent(speed);
+  const char *durationStr = endPtr + 1;
+  long duration = strtol(durationStr, &endPtr, 10);
+  if (endPtr == durationStr || *endPtr != '\0') {
+    return;  // no digits, or trailing garbage after the number - malformed
+  }
+
+  if (percent <= 0 || percent > MAX_TEST_PERCENT) {
+    return;  // out of the firmware-enforced bound - reject
+  }
+  if (duration <= 0 || duration > MAX_TEST_DURATION_S) {
+    return;  // out of the firmware-enforced bound - reject
+  }
+
+  enterRunning((int)percent, (int)duration);
 }
 
-int extractSpeedPercent(const char *payload) {
-  const char *key = "\"speed\":";
-  const char *pos = strstr(payload, key);
-  if (pos == nullptr) {
-    return -1;
+void handleCommandLine(const char *line) {
+  // Any received line - valid or not - proves the host is still there;
+  // see this file's own header comment on HOST_TIMEOUT_MS.
+  lastHostTrafficMillis = millis();
+
+  if (strcmp(line, "PING") == 0) {
+    Serial.print("PONG:");
+    Serial.print(FIRMWARE_VERSION);
+    Serial.print(":");
+    Serial.println(BOARD_NAME);
+    return;
   }
-  return atoi(pos + strlen(key));
+  if (strcmp(line, "STATUS") == 0) {
+    reportStatus();
+    return;
+  }
+  if (strcmp(line, "ARM") == 0) {
+    if (safetyState == STATE_SAFE) {
+      enterArmed();
+    } else {
+      reportStatus();  // already ARMED/RUNNING - report current state, change nothing
+    }
+    return;
+  }
+  if (strcmp(line, "DISARM") == 0) {
+    enterSafe();
+    return;
+  }
+  if (strcmp(line, "STOP") == 0) {
+    enterSafe();
+    return;
+  }
+  if (strncmp(line, "TEST:", 5) == 0) {
+    handleTestCommand(line + 5);
+    return;
+  }
+  // Unrecognized command: ignored outright - never a fault, never a
+  // state change, and (per the timestamp update above) never treated as
+  // host silence either.
 }
 
 // ---- Voltage sensing ----
@@ -227,10 +426,9 @@ const uint8_t DS18B20_CONVERT_T = 0x44;
 const uint8_t DS18B20_READ_SCRATCHPAD = 0xBE;
 const uint8_t SCRATCHPAD_BYTES = 9;  // temp LSB/MSB, TH, TL, config, 3 reserved, CRC
 
-// Cached so a transient bus glitch (no presence pulse, or a failed CRC)
-// on any one tick reports the last good reading instead of a wild or
-// silently-wrong value flowing all the way to the dashboard.
-float lastGoodTempC = 25.0;
+// lastGoodTempC/tempEverValid are declared near the top of this file
+// (with the other global state), not here - see that declaration's own
+// comment for why.
 
 float readPackTempC() {
   if (!oneWireReset()) {
@@ -241,7 +439,7 @@ float readPackTempC() {
 
   // 12-bit conversion takes up to 750ms. Busy-waiting here is fine: it
   // happens once per TELEMETRY_INTERVAL_MS tick, and pollSerialCommands()
-  // picks back up as soon as this returns - a motor command sent during
+  // picks back up as soon as this returns - a host command sent during
   // this window just sits in the UART's own receive buffer briefly.
   delay(750);
 
@@ -280,5 +478,6 @@ float readPackTempC() {
 
   int16_t rawTemp = (scratchpad[1] << 8) | scratchpad[0];
   lastGoodTempC = rawTemp / 16.0;
+  tempEverValid = true;
   return lastGoodTempC;
 }

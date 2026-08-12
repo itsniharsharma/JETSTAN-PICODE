@@ -30,6 +30,8 @@ def _config(tmp_path, **overrides) -> ArduinoConfig:
         arduino_cli_path="arduino-cli",
         arduino_cli_config_file=tmp_path / "state" / "arduino-cli" / "arduino-cli.yaml",
         compile_timeout_seconds=60,
+        core_version=None,
+        cli_min_version=None,
     )
     values.update(overrides)
     return ArduinoConfig(**values)
@@ -152,6 +154,23 @@ def test_changed_firmware_flashes_verifies_and_persists_state(tmp_path, mocker) 
 
     expected_fingerprint = Firmware.load(config.firmware_path).fingerprint
     assert FirmwareStateStore(config.state_dir).read() == expected_fingerprint
+
+
+def test_check_and_flash_logs_resolved_configuration(tmp_path, mocker, caplog) -> None:
+    """None of these are credentials (MQTT auth is a separate config
+    class) - safe, and useful, to log in full."""
+    config = _config(tmp_path)
+    config.firmware_path.write_bytes(b"content")
+    mocker.patch("software.arduino_updates.resolve_port", return_value="/dev/ttyACM0")
+    flasher = mocker.Mock()
+    flasher.verify.return_value = True
+    mocker.patch("software.arduino_updates.get_flasher", return_value=flasher)
+
+    with caplog.at_level(logging.INFO):
+        check_and_flash(config)
+
+    assert "board=uno" in caplog.text
+    assert str(config.firmware_path) in caplog.text
 
 
 def test_check_and_flash_propagates_errors(tmp_path, mocker) -> None:

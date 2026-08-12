@@ -195,7 +195,8 @@ is a small, real dependency-graph task runner:
 | File | Responsibility |
 |---|---|
 | `dag.py` | `Task(name, run, depends_on, critical)` + `run_dag()`. Real topological ordering (Kahn's algorithm), cycle/unknown-dependency/duplicate-name detection *before* anything runs, per-task failure isolation (a `critical=True` task's failure marks everything downstream "skipped" rather than attempted; a bug in one task never crashes the runner itself). |
-| `pipeline.py` | This project's concrete graph: `compile_arduino_firmware` → `flash_arduino_firmware`. A future hardware target means registering more tasks *here* — `dag.py` never changes. |
+| `bootstrap.py` | `bootstrap_environment()` (installs/prepares pyserial, the Arduino core, and the state directory — the same runtime-installable set this project has always been willing to automate) and `validate_environment()` (checks-only: Python version, arduino-cli/avrdude/core presence, `dialout` group membership, state dir writability). Both are `critical=True` DAG tasks and the DAG's true root. |
+| `pipeline.py` | This project's concrete graph: `bootstrap_environment` → `validate_environment` → `compile_arduino_firmware` → `verify_or_flash_arduino` → `start_serial_telemetry`. A future hardware target means registering more tasks *here* — `dag.py` never changes. |
 | `__init__.py` | `run_deployment_dag()` — never raises, exactly mirroring `sync_firmware_safe`'s contract. |
 
 `jetstan_agent/cli.py` calls this generically (`from software.deployment
@@ -404,7 +405,14 @@ Task 1: compile_arduino_firmware  (depends_on: nothing)
            - atomic-write it to firmware_path
            - persist the new source fingerprint
 
-Task 2: flash_arduino_firmware  (depends_on: compile_arduino_firmware)
+(Two tasks now run before Task 1: `bootstrap_environment` - installs
+pyserial, provisions the Arduino core, creates the state dir - then
+`validate_environment` - checks-only: Python version, arduino-cli/
+avrdude/core presence, `dialout` group membership, state dir
+writability. Both are critical=True; a failure in either blocks
+compile/flash/telemetry entirely. See `bootstrap.py`.)
+
+Task 2: verify_or_flash_arduino  (depends_on: compile_arduino_firmware)
    if compile_arduino_firmware failed (critical=True): this task is
    SKIPPED, not attempted - never flash from an unknown compile state
    else check_and_flash():
@@ -425,6 +433,64 @@ Task 2: flash_arduino_firmware  (depends_on: compile_arduino_firmware)
            mismatch → VerificationError, state NOT marked as flashed
            on full success: persist the new firmware fingerprint
 ```
+
+### 4.4.1 Motor safety: bounded, explicit test protocol
+
+The Raspberry Pi is not the real-time motor controller; the Arduino is.
+The Pi can only ever ask the Arduino to run a bounded, explicitly-armed
+test - never command the motor directly, and never as a side effect of
+OTA install, firmware flashing, or agent startup.
+
+**Firmware state machine** (`motor_test.ino`):
+
+```
+BOOT -> SAFE                  always, unconditionally - motor at 0%
+SAFE -> ARMED                  on ARM
+ARMED -> RUNNING               on a valid, in-bounds TEST command
+RUNNING -> SAFE                 duration expiry, STOP, DISARM, invalid
+                                 command, or host communication timeout
+ARMED -> SAFE                   STOP, DISARM, or host communication timeout
+```
+
+`MAX_TEST_PERCENT` (95) and `MAX_TEST_DURATION_S` (5) are firmware
+constants, enforced independently of anything the Pi sends - a
+`TEST:99:5` is rejected outright, in firmware, even though the Pi-side
+CLI would already have refused to send it. `HOST_TIMEOUT_MS` (3000ms)
+forces `SAFE` if no host traffic arrives while `ARMED`/`RUNNING` - the
+Pi crashing, the USB cable disconnecting, or `jetstan-agent` hanging
+must never leave the motor spinning.
+
+**Protocol** - newline-delimited ASCII, not JSON/binary (no
+high-frequency real-time need that would justify either):
+
+```
+Host -> Arduino:  PING | STATUS | ARM | DISARM | TEST:<percent>:<seconds> | STOP
+Arduino -> Host:  PONG:<firmware_version>:<board> | STATE:<SAFE|ARMED|RUNNING>:<percent> | TLM:{...}
+```
+
+**Linux side** - `serial_telemetry.py` remains the sole owner of the
+serial connection (unchanged constraint); it sequences PING → ARM →
+TEST → (heartbeat `STATUS` polls, also satisfying the firmware's own
+watchdog) → SAFE entirely inside its existing read loop, driven by a
+small `_TestSequence` state tracked locally, never a second connection
+or thread. `jetstan-ev test-motor --target 10 --duration 5` (see
+`software/cli.py`) only ever writes a request file
+(`motor_test_request.json`, under `ArduinoConfig.state_dir`) and polls
+for a result file (`motor_test_result.json`) - it never touches pyserial
+itself.
+
+```bash
+jetstan-ev test-motor --target 10 --duration 5
+```
+
+**Migration path to a production MCU**: `motor_test.ino` is explicitly a
+development/bring-up target. The protocol (`PING`/`ARM`/`TEST`/`STOP`/
+`STATE`/`PONG`) and the Linux-side sequencing in `serial_telemetry.py`
+are the actual interface contract; a production MCU that speaks the same
+lines over the same USB-serial link is a drop-in replacement with zero
+Linux-side changes. A future move to CAN or a different transport would
+change only `serial_telemetry.py`'s connection layer - the request/
+result IPC files, the CLI, and the state-machine semantics stay the same.
 
 ### 4.5 MQTT command routing (general case)
 
@@ -677,6 +743,8 @@ Notable test files, mapped to what they actually prove:
 | `test_deployment_dag.py` | The generic DAG engine in isolation — ordering, cycle detection, duplicate-name detection, critical-vs-non-critical failure propagation — with no Arduino-specific code anywhere in the test. |
 | `test_arduino_compiler.py` | Source-fingerprint-based skip logic, exact (not globbed) output-file matching, the `$HOME`/`$XDG_*` environment pinning. |
 | `test_jetstan_deploy.py` | The release tool's own safety checks — refuses to re-publish an already-live version, aborts before publishing on a test failure, never reaches the MQTT publish step if the PyPI upload itself failed. |
+| `test_serial_telemetry.py` | The bounded motor-test sequence (PING→ARM→TEST→SAFE) through the real single-owner read loop — including timeout and unexpected-state rejection at every stage, and that a stale/already-seen request is never re-run. |
+| `test_cli.py` | `jetstan-ev test-motor` never opens a serial connection itself — only writes a request file and polls a result file — and rejects out-of-bounds `--target`/`--duration` before ever writing anything. |
 
 Run the full suite: `pytest -q` (or `python -m jetstan_cli.jetstan_deploy
 --dry-run`, which runs it as part of the same gate a real release goes

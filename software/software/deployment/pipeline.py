@@ -1,10 +1,22 @@
 """This project's concrete deployment DAG.
 
-Compile Arduino firmware, flash it, ensure this feature's own Python
-dependencies are present, then start reading real sensor telemetry back
-from the board (and forwarding motor speed commands to it). Adding a
-future board (e.g. a custom PCB) means adding its own tasks here, with
-their own ``depends_on`` - ``dag.py`` itself never needs to change.
+Root the DAG in environment reconciliation and validation
+(``bootstrap.py``) before anything hardware-facing runs, then compile
+Arduino firmware, flash/verify it, and start reading real sensor
+telemetry back from the board (and forwarding motor speed commands to
+it). Adding a future board (e.g. a custom PCB) means adding its own
+tasks here, with their own ``depends_on`` - ``dag.py`` itself never
+needs to change.
+
+``bootstrap_environment`` and ``validate_environment`` are both
+``critical=True``: a failure in either blocks every downstream task
+(compile, flash, telemetry) via ``dag.py``'s existing critical-failure
+propagation - a half-provisioned host must never silently proceed to
+flash firmware or report itself operational. Neither ARM nor TEST is
+ever sent by anything in this file - see ``motor_test.ino``'s own header
+comment and ``software/cli.py``'s docstring on why motor activation must
+always be a deliberate, human-invoked action, never a side effect of
+environment preparation or a software update.
 """
 
 from __future__ import annotations
@@ -15,10 +27,29 @@ from software.deployment.dag import Task
 
 logger = logging.getLogger(__name__)
 
+_BOOTSTRAP_ENVIRONMENT = "bootstrap_environment"
+_VALIDATE_ENVIRONMENT = "validate_environment"
 _COMPILE_ARDUINO_FIRMWARE = "compile_arduino_firmware"
-_FLASH_ARDUINO_FIRMWARE = "flash_arduino_firmware"
-_INSTALL_PYTHON_DEPENDENCIES = "install_python_dependencies"
+_VERIFY_OR_FLASH_ARDUINO = "verify_or_flash_arduino"
 _START_SERIAL_TELEMETRY = "start_serial_telemetry"
+
+
+def _bootstrap_environment_task() -> str:
+    from software.arduino_updates.config import ArduinoConfig
+    from software.deployment.bootstrap import bootstrap_environment
+
+    config = ArduinoConfig.from_env()
+    result = bootstrap_environment(config)
+    return result.detail
+
+
+def _validate_environment_task() -> str:
+    from software.arduino_updates.config import ArduinoConfig
+    from software.deployment.bootstrap import validate_environment
+
+    config = ArduinoConfig.from_env()
+    result = validate_environment(config)
+    return result.detail
 
 
 def _compile_arduino_task() -> str:
@@ -35,7 +66,7 @@ def _compile_arduino_task() -> str:
     return f"compiled: {result.hex_path}"
 
 
-def _flash_arduino_task() -> str:
+def _verify_or_flash_arduino_task() -> str:
     from software.arduino_updates import check_and_flash
     from software.arduino_updates.config import ArduinoConfig
     from software.sensors.motor_control import clear_pending_command
@@ -56,16 +87,6 @@ def _flash_arduino_task() -> str:
     return f"flashed+verified: {result.detail}"
 
 
-def _install_python_dependencies_task() -> None:
-    from software.arduino_updates.config import ArduinoConfig
-    from software.deployment.dependencies import ensure_pyserial_installed
-
-    config = ArduinoConfig.from_env()
-    if not config.enabled:
-        return
-    ensure_pyserial_installed()
-
-
 def _start_serial_telemetry_task() -> None:
     from software.arduino_updates.config import ArduinoConfig
     from software.arduino_updates.discovery import resolve_port
@@ -81,23 +102,29 @@ def _start_serial_telemetry_task() -> None:
 def build_pipeline() -> list[Task]:
     """Build this project's deployment task graph."""
     return [
-        Task(name=_COMPILE_ARDUINO_FIRMWARE, run=_compile_arduino_task, critical=True),
+        Task(name=_BOOTSTRAP_ENVIRONMENT, run=_bootstrap_environment_task, critical=True),
         Task(
-            name=_FLASH_ARDUINO_FIRMWARE,
-            run=_flash_arduino_task,
-            depends_on=(_COMPILE_ARDUINO_FIRMWARE,),
+            name=_VALIDATE_ENVIRONMENT,
+            run=_validate_environment_task,
+            depends_on=(_BOOTSTRAP_ENVIRONMENT,),
             critical=True,
         ),
-        # Runtime-installed, not pinned in pyproject.toml: only devices
-        # that actually enable Arduino/sensor support ever need it - see
-        # dependencies.py's docstring.
         Task(
-            name=_INSTALL_PYTHON_DEPENDENCIES, run=_install_python_dependencies_task, critical=True
+            name=_COMPILE_ARDUINO_FIRMWARE,
+            run=_compile_arduino_task,
+            depends_on=(_VALIDATE_ENVIRONMENT,),
+            critical=True,
+        ),
+        Task(
+            name=_VERIFY_OR_FLASH_ARDUINO,
+            run=_verify_or_flash_arduino_task,
+            depends_on=(_COMPILE_ARDUINO_FIRMWARE,),
+            critical=True,
         ),
         Task(
             name=_START_SERIAL_TELEMETRY,
             run=_start_serial_telemetry_task,
-            depends_on=(_FLASH_ARDUINO_FIRMWARE, _INSTALL_PYTHON_DEPENDENCIES),
+            depends_on=(_VERIFY_OR_FLASH_ARDUINO,),
             critical=False,
         ),
     ]

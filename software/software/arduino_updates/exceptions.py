@@ -47,3 +47,10 @@ class FlashError(ArduinoUpdateError):
 
 class VerificationError(ArduinoUpdateError):
     """Post-flash verification found a mismatch between board and firmware."""
+
+
+class ToolchainError(ArduinoUpdateError):
+    """The host's Arduino toolchain (arduino-cli, avrdude, or a core
+    platform) is missing or incompatible, and could not be safely
+    resolved by software alone - see provisioner.py's own docstring on
+    exactly which parts are, and are not, auto-provisioned."""

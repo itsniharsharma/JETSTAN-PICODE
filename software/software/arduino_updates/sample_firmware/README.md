@@ -1,15 +1,48 @@
 # Sample firmware: `motor_test`
 
 Sketch for the OTA -> Raspberry Pi -> Arduino flashing pipeline (see
-`software/arduino_updates/`). It drives a motor driver's `RPWM`/`LPWM`
-pins (5 and 6) at a duty cycle remotely adjustable from the dashboard
-(20% at boot, until the first command arrives), and reports the
-vehicle's real pack voltage and pack temperature over serial once a
-second — see the wiring and protocol notes in `motor_test.ino`'s own
-header comment. `software/sensors/serial_telemetry.py` reads that
-serial output (and forwards speed commands back) on the Pi side;
-`software/deployment/pipeline.py` starts it automatically once flashing
-has settled.
+`software/arduino_updates/`). This is the deterministic, hardware-facing
+side of the Linux <-> Arduino boundary: the Pi is never the real-time
+motor controller and can only ask this firmware to run a bounded,
+explicitly-armed test - see "Motor safety state machine" below - plus it
+reports the vehicle's real pack voltage and pack temperature over serial
+once a second. `software/sensors/serial_telemetry.py` (the sole owner of
+the serial connection) reads that output and sequences motor tests on
+the Pi side; `software/deployment/pipeline.py` starts it automatically
+once flashing has settled.
+
+This is a development/bring-up MCU target, not final production
+hardware - see `TECHNICAL.md`'s "Linux <-> MCU boundary" section at the
+repo root for how this is expected to migrate to a production MCU later
+without the Linux side needing a rewrite.
+
+## Motor safety state machine
+
+```
+BOOT -> SAFE                 always, unconditionally - motor at 0%
+SAFE -> ARMED                 on ARM
+ARMED -> RUNNING              on a valid, in-bounds TEST command
+RUNNING -> SAFE                duration expiry, STOP, DISARM, invalid
+                                command, or host communication timeout
+ARMED -> SAFE                  STOP, DISARM, or host communication timeout
+```
+
+The motor is at 0% in every state except RUNNING. Booting, being
+flashed, or being armed never spins the motor - only an explicit,
+in-bounds `TEST` command received while `ARMED` does. See
+`motor_test.ino`'s own header comment for the exact protocol, the
+firmware-enforced `MAX_TEST_PERCENT`/`MAX_TEST_DURATION_S` limits (95%
+and 5s for this build), and the host-communication watchdog that forces
+`SAFE` if the Pi stops talking. **The Arduino enforces these limits
+independently - the Pi's own CLI-side validation is a convenience, never
+the safety boundary.**
+
+Run the bounded test explicitly (never automatic - not from install,
+flash, or agent startup):
+
+```bash
+jetstan-ev test-motor --target 10 --duration 5
+```
 
 Temperature reads are CRC-8 validated against the DS18B20's own
 scratchpad checksum — a bad read (most commonly: no pull-up resistor on
