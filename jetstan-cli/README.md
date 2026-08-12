@@ -8,24 +8,26 @@ a standalone PyPI package, not a submodule of the OTA agent.
 It never talks to PostgreSQL or MQTT directly (see the repo root
 `TECHNICAL.md` for the full architecture).
 
-## Phase 2.1 status
-
-Exactly three commands exist:
+## Command surface
 
 ```
 jetstan --help
 jetstan --version
 jetstan health
+jetstan batch create|list|show|assign
+jetstan deploy
+jetstan release
 ```
 
-Nothing else. `jetstan_cli/commands/*.py` are documented placeholders
-for future subcommands (`publish`, `deployment-group`, `deployment`,
-`release`) — not wired into the CLI yet, since the Control Plane has
-no business logic to back them.
+`jetstan_cli/commands/{deployment,publish}.py` remain documented
+placeholders for future subcommands — not wired into the CLI yet, since
+the Control Plane has no business logic to back them (see each module's
+own docstring for what it will eventually do).
 
 `jetstan_deploy.py`, the working release tool relocated here from the
-old top-level `scripts/`, is unrelated to the `jetstan` command and
-still runs via `python -m jetstan_cli.jetstan_deploy`.
+old top-level `scripts/`, is what `jetstan release` wraps (see
+`commands/release.py`) — it also still runs standalone via
+`python -m jetstan_cli.jetstan_deploy`.
 
 ## Installing
 
@@ -44,8 +46,8 @@ Either way, this registers the `jetstan` console script.
 
 ## Configuration
 
-`jetstan health` needs to know where the Control Plane is. Set
-`JETSTAN_API` — there is no hardcoded default:
+Every command except `--help`/`--version` needs to know where the
+Control Plane is. Set `JETSTAN_API` — there is no hardcoded default:
 
 ```bash
 cp .env.example .env
@@ -66,7 +68,22 @@ jetstan health
 # ✓ Control Plane Healthy      (exit code 0)
 # or
 # ✗ Control Plane Unreachable  (exit code 1)
+
+jetstan batch create MFG-20260807-L01
+jetstan batch list
+jetstan batch show MFG-20260807-L01
+jetstan batch assign --device <serial> --to MFG-20260807-L01
+
+jetstan deploy --release 2.5.0 --batch MFG-20260807-L01
+
+jetstan release --package agent   # or --package cli / --package software
 ```
+
+`batch`/`deploy` are thin HTTP clients only — every actual rule (does a
+batch exist, can a release be deployed, MQTT publish) lives in
+`cloud-logics`; see each command module's own docstring. `release`
+wraps `jetstan_deploy.py`'s real, hard-to-reverse build/test/PyPI-upload
+flow — it prompts for confirmation unless `--yes` is given.
 
 ## Testing
 

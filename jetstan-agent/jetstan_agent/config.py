@@ -14,21 +14,14 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from dotenv import load_dotenv
+from jetstan_agent._dotenv import load_local_env
 
-# Loads variables from jetstan-agent/.env (if present) into the process
-# environment for local development. Explicit path, not a bare
-# load_dotenv() relying on upward search from cwd: this module is one
-# level under the jetstan-agent/ project root regardless of where the
-# calling process's cwd happens to be (repo root, this directory, or an
-# installed venv), so anchoring to __file__ is what makes it findable
-# consistently - including from jetstan-cli's jetstan_deploy.py's own
-# publish_ota_message(), which imports this module regardless of where
-# it itself is invoked from.
-# Never overrides variables that are already set, so real deployments
-# (systemd, CI) are unaffected. A no-op when no .env file exists, so
-# this is always safe to call.
-load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+# See _dotenv.py: loads jetstan-agent/.env for local development (a
+# no-op in production, where systemd's EnvironmentFile= already
+# populates the environment) - including when jetstan-cli's
+# jetstan_deploy.py imports this module directly, independent of import
+# order.
+load_local_env()
 
 DEFAULT_PORT = 8883  # HiveMQ Cloud TLS port
 DEFAULT_KEEPALIVE_SECONDS = 60
@@ -106,9 +99,9 @@ class MQTTConfig:
         the same code runs unmodified across a developer's Raspberry Pi,
         CI, and future automotive targets — only the environment changes.
         """
-        host = os.environ.get(_ENV_HOST)
-        username = os.environ.get(_ENV_USERNAME)
-        password = os.environ.get(_ENV_PASSWORD)
+        host = os.environ.get(_ENV_HOST, "")
+        username = os.environ.get(_ENV_USERNAME, "")
+        password = os.environ.get(_ENV_PASSWORD, "")
 
         missing = [
             name

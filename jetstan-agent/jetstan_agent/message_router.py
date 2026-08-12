@@ -39,7 +39,7 @@ def route_message(payload: bytes) -> None:
         return
 
     command_type = command.get("type")
-    handler = _HANDLERS.get(command_type)
+    handler = _HANDLERS.get(command_type) if isinstance(command_type, str) else None
     if handler is None:
         logger.warning("Unknown command type: %r", command_type)
         return
@@ -74,10 +74,30 @@ def _handle_heartbeat(command: dict[str, Any]) -> None:
     logger.info("Heartbeat requested.")
 
 
+# Guards against two "ota.available" messages (a genuine duplicate
+# delivery, or an operator/script re-publishing by mistake) triggering
+# two concurrent `pip install --upgrade` runs against the same venv.
+# apply_update()'s own idempotency check ("already this version, no-op")
+# reads current_version() at call time - it cannot see a sibling call
+# that started moments earlier and hasn't finished installing yet, so a
+# second, unguarded call could genuinely race the first. A lock (not a
+# plain flag) is deliberate: acquire(blocking=False) is atomic, where a
+# plain bool read-then-set is not.
+_update_in_progress = threading.Lock()
+
+
 def _handle_ota_available(command: dict[str, Any]) -> None:
     logger.info("OTA update available")
     version = command.get("version")
     logger.info("Version: %s", version)
+
+    if not _update_in_progress.acquire(blocking=False):
+        logger.warning(
+            "An OTA update is already in progress; ignoring overlapping "
+            "'ota.available' message for version %s.",
+            version,
+        )
+        return
 
     # apply_update() retries for minutes if the index hasn't propagated yet;
     # running it on its own thread keeps the MQTT network loop (and its
@@ -86,8 +106,15 @@ def _handle_ota_available(command: dict[str, Any]) -> None:
 
 
 def _apply_update_and_restart(version: str | None) -> None:
-    if updater.apply_update(version):
-        updater.trigger_restart()
+    try:
+        if updater.apply_update(version):
+            updater.trigger_restart()
+    finally:
+        # Unreachable on the trigger_restart() path - os._exit() there
+        # terminates the process before this runs, but that's fine: the
+        # lock (and this whole process) ceases to exist together, and the
+        # next boot starts with a fresh, unlocked one.
+        _update_in_progress.release()
 
 
 def _load_custom_handlers() -> dict[str, CommandHandler]:

@@ -1,8 +1,9 @@
 """Tests for jetstan_cli.cli.
 
-Exactly three commands exist on the ``jetstan`` command surface:
-``--help`` (Typer's own), ``--version``, and ``health``. These tests
-cover all three plus ``health``'s failure paths.
+Covers the top-level ``jetstan`` command surface itself: ``--help``
+(Typer's own), ``--version``, and ``health`` (plus its failure paths).
+``batch``, ``deploy``, and ``release`` each have their own dedicated
+test file (test_batch_cli.py, test_deploy_cli.py, test_release_cli.py).
 """
 
 from __future__ import annotations

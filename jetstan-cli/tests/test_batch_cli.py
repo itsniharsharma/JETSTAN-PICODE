@@ -1,11 +1,11 @@
 """Tests for jetstan_cli.commands.batch - the `jetstan batch ...` sub-app.
 
-`httpx.request` is mocked at the module boundary (`jetstan_cli.commands.
-batch.httpx.request`) - same convention test_cli.py already uses for
-`health`'s `httpx.get`. No business logic is exercised here (there is
-none, by design - see the module's own docstring); these tests only
-prove the CLI parses arguments correctly, calls the right endpoint, and
-reports the API's response and errors faithfully.
+`httpx.request` is mocked at the shared `jetstan_cli.api_client` module
+boundary that `batch` (and `deploy` - see test_deploy_cli.py) routes
+every call through. No business logic is exercised here (there is none,
+by design - see the module's own docstring); these tests only prove the
+CLI parses arguments correctly, calls the right endpoint, and reports
+the API's response and errors faithfully.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ def _response(status_code: int, json_body: dict | list) -> httpx.Response:
 
 def test_create_batch_prints_confirmation_on_success(mocker) -> None:
     mocker.patch(
-        "jetstan_cli.commands.batch.httpx.request",
+        "jetstan_cli.api_client.httpx.request",
         return_value=_response(201, {"batch_id": "MFG-20260807-L01", "created_at": "2026-08-07T00:00:00Z"}),
     )
 
@@ -44,7 +44,7 @@ def test_create_batch_prints_confirmation_on_success(mocker) -> None:
 
 def test_create_batch_reports_conflict_error(mocker) -> None:
     mocker.patch(
-        "jetstan_cli.commands.batch.httpx.request",
+        "jetstan_cli.api_client.httpx.request",
         return_value=_response(409, {"detail": "Batch 'MFG-20260807-L01' already exists."}),
     )
 
@@ -56,7 +56,7 @@ def test_create_batch_reports_conflict_error(mocker) -> None:
 
 def test_list_batches_prints_each_batch(mocker) -> None:
     mocker.patch(
-        "jetstan_cli.commands.batch.httpx.request",
+        "jetstan_cli.api_client.httpx.request",
         return_value=_response(
             200,
             [
@@ -74,7 +74,7 @@ def test_list_batches_prints_each_batch(mocker) -> None:
 
 
 def test_list_batches_reports_when_none_exist(mocker) -> None:
-    mocker.patch("jetstan_cli.commands.batch.httpx.request", return_value=_response(200, []))
+    mocker.patch("jetstan_cli.api_client.httpx.request", return_value=_response(200, []))
 
     result = runner.invoke(app, ["batch", "list"])
 
@@ -84,7 +84,7 @@ def test_list_batches_reports_when_none_exist(mocker) -> None:
 
 def test_show_batch_prints_details(mocker) -> None:
     mocker.patch(
-        "jetstan_cli.commands.batch.httpx.request",
+        "jetstan_cli.api_client.httpx.request",
         return_value=_response(200, {"batch_id": "MFG-20260807-L01", "created_at": "2026-08-07T00:00:00Z"}),
     )
 
@@ -96,7 +96,7 @@ def test_show_batch_prints_details(mocker) -> None:
 
 def test_show_batch_reports_not_found(mocker) -> None:
     mocker.patch(
-        "jetstan_cli.commands.batch.httpx.request",
+        "jetstan_cli.api_client.httpx.request",
         return_value=_response(404, {"detail": "Batch 'x' does not exist."}),
     )
 
@@ -108,7 +108,7 @@ def test_show_batch_reports_not_found(mocker) -> None:
 
 def test_assign_prints_transition_on_success(mocker) -> None:
     mocker.patch(
-        "jetstan_cli.commands.batch.httpx.request",
+        "jetstan_cli.api_client.httpx.request",
         return_value=_response(
             200,
             {
@@ -130,7 +130,7 @@ def test_assign_prints_transition_on_success(mocker) -> None:
 
 def test_assign_reports_no_op_when_already_in_target_batch(mocker) -> None:
     mocker.patch(
-        "jetstan_cli.commands.batch.httpx.request",
+        "jetstan_cli.api_client.httpx.request",
         return_value=_response(
             200,
             {
@@ -152,7 +152,7 @@ def test_assign_reports_no_op_when_already_in_target_batch(mocker) -> None:
 
 def test_assign_reports_device_not_found(mocker) -> None:
     mocker.patch(
-        "jetstan_cli.commands.batch.httpx.request",
+        "jetstan_cli.api_client.httpx.request",
         return_value=_response(404, {"detail": "Device 'x' does not exist."}),
     )
 
@@ -164,7 +164,7 @@ def test_assign_reports_device_not_found(mocker) -> None:
 
 def test_batch_commands_report_unreachable_control_plane(mocker) -> None:
     mocker.patch(
-        "jetstan_cli.commands.batch.httpx.request", side_effect=httpx.ConnectError("refused")
+        "jetstan_cli.api_client.httpx.request", side_effect=httpx.ConnectError("refused")
     )
 
     result = runner.invoke(app, ["batch", "list"])

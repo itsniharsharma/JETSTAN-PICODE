@@ -72,14 +72,18 @@ def test_run_forever_starts_watchdog_thread_when_under_systemd(mocker, monkeypat
     thread_cls.return_value.start.assert_called_once()
 
 
-def test_handle_connect_subscribes_to_update_topic(mocker) -> None:
+def test_handle_connect_subscribes_to_update_topic_at_qos_1(mocker) -> None:
+    """QoS 1 (at-least-once), not the client's own default of 0 - a
+    dropped ota.available message must be redelivered by the broker, not
+    simply lost. Safe because apply_update() is already explicitly
+    idempotent against a duplicate/redelivered message."""
     client, mock_paho_client = _build_client(mocker)
     reason_code = MagicMock(is_failure=False)
     notify_ready = mocker.patch("jetstan_agent.mqtt.sd_notify.notify_ready")
 
     client._handle_connect(mock_paho_client, None, MagicMock(), reason_code, None)
 
-    mock_paho_client.subscribe.assert_called_once_with("jetstan/demo/update")
+    mock_paho_client.subscribe.assert_called_once_with("jetstan/demo/update", qos=1)
     notify_ready.assert_called_once()
 
 

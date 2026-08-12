@@ -1,9 +1,12 @@
 """Tests for jetstan_cli.commands.deploy - the `jetstan deploy` command.
 
-`httpx.post` is mocked at the module boundary, matching test_batch_cli.py's
-own convention. No business logic is exercised here (there is none, by
-design) - these tests prove argument parsing, the right endpoint gets
-called, and the API's response/errors are reported faithfully.
+`httpx.request` is mocked at the `api_client` module boundary - `deploy`
+routes every call through `jetstan_cli.api_client.request` (see that
+module's docstring), the same shared plumbing `batch` uses, so this
+mocks the same boundary `test_batch_cli.py` already does. No business
+logic is exercised here (there is none, by design) - these tests prove
+argument parsing, the right endpoint gets called, and the API's
+response/errors are reported faithfully.
 
 v1 scope: `jetstan deploy` is a single flat command - there is no
 `jetstan deploy list`/`show` to test (see
@@ -33,7 +36,7 @@ def _response(status_code: int, json_body: dict) -> httpx.Response:
 
 def test_deploy_reports_success(mocker) -> None:
     request = mocker.patch(
-        "jetstan_cli.commands.deploy.httpx.post",
+        "jetstan_cli.api_client.httpx.request",
         return_value=_response(200, {"release": "2.5.0", "matched_device_count": 3, "published": True}),
     )
 
@@ -41,15 +44,16 @@ def test_deploy_reports_success(mocker) -> None:
 
     assert result.exit_code == 0
     assert "Deployed 2.5.0 to 3 device(s)" in result.output
-    url, kwargs = request.call_args.args[0], request.call_args.kwargs
+    method, url = request.call_args.args
+    assert method == "POST"
     assert url.endswith("/deploy")
-    assert kwargs["json"]["release"] == "2.5.0"
-    assert kwargs["json"]["batch"] == "QA"
+    assert request.call_args.kwargs["json"]["release"] == "2.5.0"
+    assert request.call_args.kwargs["json"]["batch"] == "QA"
 
 
 def test_deploy_composes_multiple_filters(mocker) -> None:
     request = mocker.patch(
-        "jetstan_cli.commands.deploy.httpx.post",
+        "jetstan_cli.api_client.httpx.request",
         return_value=_response(200, {"release": "2.5.0", "matched_device_count": 3, "published": True}),
     )
 
@@ -76,7 +80,7 @@ def test_deploy_composes_multiple_filters(mocker) -> None:
 
 def test_deploy_reports_publish_failure(mocker) -> None:
     mocker.patch(
-        "jetstan_cli.commands.deploy.httpx.post",
+        "jetstan_cli.api_client.httpx.request",
         return_value=_response(200, {"release": "2.5.0", "matched_device_count": 3, "published": False}),
     )
 
@@ -95,7 +99,7 @@ def test_deploy_requires_release() -> None:
 
 def test_deploy_reports_release_not_found(mocker) -> None:
     mocker.patch(
-        "jetstan_cli.commands.deploy.httpx.post",
+        "jetstan_cli.api_client.httpx.request",
         return_value=_response(404, {"detail": "Release '9.9.9' is not published."}),
     )
 
@@ -107,7 +111,7 @@ def test_deploy_reports_release_not_found(mocker) -> None:
 
 def test_deploy_reports_no_matching_devices(mocker) -> None:
     mocker.patch(
-        "jetstan_cli.commands.deploy.httpx.post",
+        "jetstan_cli.api_client.httpx.request",
         return_value=_response(404, {"detail": "No devices match the given filters."}),
     )
 
@@ -118,7 +122,7 @@ def test_deploy_reports_no_matching_devices(mocker) -> None:
 
 
 def test_deploy_reports_unreachable_control_plane(mocker) -> None:
-    mocker.patch("jetstan_cli.commands.deploy.httpx.post", side_effect=httpx.ConnectError("refused"))
+    mocker.patch("jetstan_cli.api_client.httpx.request", side_effect=httpx.ConnectError("refused"))
 
     result = runner.invoke(app, ["deploy", "--release", "2.5.0", "--batch", "QA"])
 

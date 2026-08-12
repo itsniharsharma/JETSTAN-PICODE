@@ -25,17 +25,13 @@ import os
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from pathlib import Path
 
-from dotenv import load_dotenv
+from jetstan_agent._dotenv import load_local_env
 
-# Loads variables from jetstan-agent/.env for local development - same
-# anchored-to-__file__ pattern config.py already uses, and for the same
-# reason (this module is one level under the jetstan-agent/ project root
-# regardless of the calling process's cwd). A no-op in production, where
-# systemd's EnvironmentFile= already populates the environment, and a
-# no-op if no .env file exists.
-load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+# See _dotenv.py: loads jetstan-agent/.env for local development (a
+# no-op in production, where systemd's EnvironmentFile= already
+# populates the environment).
+load_local_env()
 
 logger = logging.getLogger(__name__)
 

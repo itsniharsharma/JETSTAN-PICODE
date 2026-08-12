@@ -306,9 +306,9 @@ def _read_mqtt_config() -> tuple[str, int, str, str, str]:
     """Minimal, self-contained MQTT config for the OTA trigger publish -
     no import of jetstan_agent, just the same env vars by convention
     (see this module's own top-level load_dotenv call)."""
-    host = os.environ.get("MQTT_HOST")
-    username = os.environ.get("MQTT_USERNAME")
-    password = os.environ.get("MQTT_PASSWORD")
+    host = os.environ.get("MQTT_HOST", "")
+    username = os.environ.get("MQTT_USERNAME", "")
+    password = os.environ.get("MQTT_PASSWORD", "")
     missing = [
         name
         for name, value in (("MQTT_HOST", host), ("MQTT_USERNAME", username), ("MQTT_PASSWORD", password))
@@ -342,7 +342,12 @@ def publish_ota_message(version: str) -> None:
         hostname=host,
         port=port,
         auth={"username": username, "password": password},
-        tls={},  # default cert verification - matches jetstan_agent/mqtt.py's tls_set()
+        # default cert verification - matches jetstan_agent/mqtt.py's tls_set(). An
+        # empty dict (not None) is what actually turns TLS on: paho's publish.single
+        # only calls client.tls_set(**tls) when tls is not None, and tls_set()'s own
+        # defaults require a verified cert - paho's type stub just doesn't reflect
+        # that a bare {} is a valid TLSParameter, hence the ignore below.
+        tls={},  # type: ignore[arg-type]
         # client_id intentionally left unset: paho auto-generates a unique
         # one-shot ID here. Reusing the agent's own client_id ("jetstan-agent")
         # would make the broker disconnect the *running* agent the moment

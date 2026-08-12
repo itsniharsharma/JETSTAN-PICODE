@@ -6,11 +6,24 @@ import logging
 
 import pytest
 
+from jetstan_agent import message_router
 from jetstan_agent.message_router import (
     _apply_update_and_restart,
     _load_custom_handlers,
     route_message,
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_update_lock():
+    """_update_in_progress is module-level, shared across every test in
+    this file - a test that leaves it held (e.g. by mocking
+    threading.Thread entirely, so _apply_update_and_restart's own
+    release() never runs) would otherwise silently break every test
+    after it."""
+    yield
+    if message_router._update_in_progress.locked():
+        message_router._update_in_progress.release()
 
 
 class _ImmediateThread:
@@ -93,6 +106,52 @@ def test_ota_available_does_not_restart_when_update_not_applied(mocker) -> None:
     route_message(json.dumps({"type": "ota.available", "version": "1.2.3"}).encode())
 
     trigger_restart.assert_not_called()
+
+
+# --- concurrency guard: two ota.available messages must never trigger
+# two concurrent pip upgrades against the same venv ---
+
+
+def test_ota_available_ignores_a_second_message_while_an_update_is_in_progress(mocker, caplog) -> None:
+    thread_cls = mocker.patch("jetstan_agent.message_router.threading.Thread")
+    message_router._update_in_progress.acquire()  # simulate an update already running
+
+    with caplog.at_level(logging.WARNING):
+        route_message(json.dumps({"type": "ota.available", "version": "1.2.3"}).encode())
+
+    thread_cls.assert_not_called()
+    assert "already in progress" in caplog.text
+
+
+def test_ota_available_lock_is_released_after_a_completed_update(mocker) -> None:
+    mocker.patch("jetstan_agent.message_router.threading.Thread", _ImmediateThread)
+    mocker.patch("jetstan_agent.message_router.updater.apply_update", return_value=False)
+
+    route_message(json.dumps({"type": "ota.available", "version": "1.2.3"}).encode())
+
+    assert not message_router._update_in_progress.locked()
+
+
+def test_ota_available_lock_is_released_even_when_apply_update_raises(mocker) -> None:
+    mocker.patch("jetstan_agent.message_router.threading.Thread", _ImmediateThread)
+    mocker.patch(
+        "jetstan_agent.message_router.updater.apply_update", side_effect=RuntimeError("boom")
+    )
+
+    with pytest.raises(RuntimeError):
+        route_message(json.dumps({"type": "ota.available", "version": "1.2.3"}).encode())
+
+    assert not message_router._update_in_progress.locked()
+
+
+def test_a_second_ota_available_is_accepted_once_the_first_attempt_finishes(mocker) -> None:
+    mocker.patch("jetstan_agent.message_router.threading.Thread", _ImmediateThread)
+    mocker.patch("jetstan_agent.message_router.updater.apply_update", return_value=False)
+
+    route_message(json.dumps({"type": "ota.available", "version": "1.2.3"}).encode())
+    route_message(json.dumps({"type": "ota.available", "version": "1.2.3"}).encode())
+
+    assert message_router.updater.apply_update.call_count == 2
 
 
 def test_unknown_command_type_logs_warning(caplog) -> None:

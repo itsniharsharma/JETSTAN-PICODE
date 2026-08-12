@@ -18,31 +18,9 @@ complexity here.
 
 from __future__ import annotations
 
-import httpx
 import typer
 
-from jetstan_cli.config import ConfigError, get_api_base_url
-
-_REQUEST_TIMEOUT_SECONDS = 10.0
-
-
-def _base_url() -> str:
-    try:
-        return get_api_base_url()
-    except ConfigError as exc:
-        typer.echo(f"jetstan: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
-
-
-def _exit_on_error(response: httpx.Response) -> None:
-    if response.is_success:
-        return
-    try:
-        detail = response.json().get("detail", response.text)
-    except ValueError:
-        detail = response.text
-    typer.echo(f"jetstan: {detail}", err=True)
-    raise typer.Exit(code=1)
+from jetstan_cli.api_client import exit_on_error, request
 
 
 def deploy(
@@ -60,24 +38,19 @@ def deploy(
     ),
 ) -> None:
     """Deploy a release to devices matching the given filters (composable with AND)."""
-    try:
-        response = httpx.post(
-            f"{_base_url()}/deploy",
-            json={
-                "release": release,
-                "batch": batch,
-                "division": division,
-                "subdivision": subdivision,
-                "model": model,
-                "mfg_after": mfg_after,
-            },
-            timeout=_REQUEST_TIMEOUT_SECONDS,
-        )
-    except httpx.RequestError as exc:
-        typer.echo(f"jetstan: cannot reach the Control Plane ({exc}).", err=True)
-        raise typer.Exit(code=1) from exc
-
-    _exit_on_error(response)
+    response = request(
+        "POST",
+        "/deploy",
+        json={
+            "release": release,
+            "batch": batch,
+            "division": division,
+            "subdivision": subdivision,
+            "model": model,
+            "mfg_after": mfg_after,
+        },
+    )
+    exit_on_error(response)
     body = response.json()
     if not body["published"]:
         typer.echo(

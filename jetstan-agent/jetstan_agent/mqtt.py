@@ -118,7 +118,12 @@ class MQTTClient:
             return
 
         logger.info("Connected to broker.")
-        client.subscribe(self._config.topic_update)
+        # QoS 1 (at-least-once), not the client default of 0: a dropped
+        # ota.available message would otherwise just never arrive, with
+        # no retry - broker-guaranteed redelivery costs nothing extra
+        # here since apply_update() is already explicitly idempotent
+        # against a duplicate/redelivered message (see message_router.py).
+        client.subscribe(self._config.topic_update, qos=1)
         logger.info("Subscribed to '%s'.", self._config.topic_update)
         sd_notify.notify_ready()
         # Same "proven alive" moment as the readiness signal above: this
