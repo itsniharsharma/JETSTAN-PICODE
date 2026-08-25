@@ -277,6 +277,21 @@ def _handle_non_telemetry_line(
         connection.write(b"ARM\n")
         active_test.stage = "awaiting_armed"
         active_test.deadline = time.time() + _ARM_CONFIRM_TIMEOUT_SECONDS
+        # See _tick_test_sequence's own heartbeat check, run immediately
+        # after this in the same loop iteration (_read_and_publish_forever
+        # calls it unconditionally whenever active_test is not None,
+        # right after this function returns - no read in between). Without
+        # this reset, last_heartbeat is still its dataclass default of
+        # 0.0 on the very first tick after a fresh sequence, so the
+        # heartbeat check ("now - last_heartbeat >= 1.0") is always true
+        # here and fires immediately: a redundant STATUS gets sent right
+        # behind ARM, Arduino legitimately replies STATE:ARMED:0 to
+        # *both*, and the second (stale, still-queued) reply then arrives
+        # after this stage has already advanced - misread as a rejection
+        # of whatever command comes next. Confirmed on real hardware:
+        # 100% reproducible every single run, exactly because 0.0 always
+        # trips the heartbeat on this very first opportunity.
+        active_test.last_heartbeat = time.time()
         return active_test
 
     state = _parse_state_line(text)
@@ -294,6 +309,10 @@ def _handle_non_telemetry_line(
             )
             active_test.stage = "awaiting_running"
             active_test.deadline = time.time() + _TEST_CONFIRM_TIMEOUT_SECONDS
+            # Same reasoning as the ARM transition above - prevents a
+            # heartbeat sent moments before this transition from being
+            # immediately followed by another one in this same iteration.
+            active_test.last_heartbeat = time.time()
             return active_test
         return _fail_test(state_dir, active_test, f"expected ARMED, Arduino reported {state_name}")
 

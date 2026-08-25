@@ -1,0 +1,41 @@
+# Version control
+.git
+.gitignore
+
+# Python virtual environments / local dev
+.venv
+venv
+*-env/
+__pycache__
+*.pyc
+*.pyo
+*.egg-info
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.benchmarks
+
+# Build outputs (Stage 1 of the Dockerfile produces its own dist/ inside
+# the build - a stale local one must never be copied in instead)
+build
+dist
+
+# Secrets / local configuration - never enters the build context
+.env
+.env.*
+!.env.example
+
+# Editor/OS cruft
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+
+# Not needed to build the wheel or run the test suite. Deliberately NOT
+# excluding *.md here: software/arduino_updates/sample_firmware/README.md
+# and software/test/README.md are declared package data in
+# pyproject.toml's [tool.setuptools.package-data] and must reach the
+# build context - a blanket *.md exclusion would silently break the wheel.
+docker/
+Dockerfile
+.dockerignore

@@ -130,6 +130,11 @@ def _report(result: dict) -> int:
 
     if result.get("passed"):
         print("RESULT: PASS")
+        print(
+            "(command-sequence confirmed: Arduino reported ARMED, then RUNNING, then SAFE, "
+            "each over its own serial reply - this build has no RPM/encoder/current-sense "
+            "feedback, so PASS does NOT by itself confirm the motor physically rotated.)"
+        )
         return 0
     print("RESULT: FAIL")
     return 1

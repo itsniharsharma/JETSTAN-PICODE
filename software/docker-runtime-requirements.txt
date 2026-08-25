@@ -1,0 +1,23 @@
+# Runtime dependency pins for the Docker image ONLY - pinned EXACTLY as
+# pyproject.toml's own [project] `dependencies` list. pyproject.toml
+# remains the single authoritative source; test_docker_runtime_requirements.py
+# (software/tests/) asserts this file and that list never silently drift
+# apart, the same "duplicated pin + drift-guard test" pattern already used
+# for PYSERIAL_REQUIREMENT in software/deployment/dependencies.py.
+#
+# Why a separate file instead of just `pip install .` from pyproject.toml
+# directly: this file is COPYed into the Dockerfile's runtime stage and
+# installed BEFORE the locally-built wheel (see Dockerfile's own comment
+# on this layer). Its content changes ONLY when a pinned dependency
+# version actually changes here AND in pyproject.toml together - never on
+# an application-code-only edit (which changes the built wheel's bytes on
+# every build, but never touches this file) and never on a
+# version-only pyproject.toml bump (a normal release, which does not
+# touch this file either). That is what makes the expensive part of this
+# build - numpy, onnxruntime, fastapi, uvicorn - cacheable by Docker
+# across ordinary application changes and ordinary releases alike.
+python-dotenv==1.2.2
+fastapi==0.140.7
+uvicorn==0.51.0
+numpy==2.5.1
+onnxruntime==1.28.0

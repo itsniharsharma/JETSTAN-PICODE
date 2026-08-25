@@ -94,6 +94,37 @@ def test_reports_pass_when_the_result_arrives(mocker) -> None:
     assert result == 0
 
 
+def test_pass_result_clarifies_it_does_not_confirm_physical_rotation(mocker, capsys) -> None:
+    """RESULT: PASS confirms the Arduino's own reported state-machine
+    sequence (ARMED -> RUNNING -> SAFE) over serial - this build has no
+    RPM/encoder/current-sense feedback, so PASS must never be read as
+    proof the motor physically turned. Real incident: exactly this
+    ambiguity was mistaken for a working motor path once already."""
+    _config(mocker)
+    request = MotorTestRequest(
+        timestamp=123.0, target_percent=10, duration_seconds=5, request_id="req-abc"
+    )
+    mocker.patch("software.cli.write_test_request", return_value=request)
+    mocker.patch(
+        "software.cli.read_test_result",
+        return_value={
+            "request_timestamp": 123.0,
+            "request_id": "req-abc",
+            "passed": True,
+            "final_state": "SAFE",
+            "detail": "completed normally",
+            "firmware_version": "0.1.0",
+            "board": "uno",
+        },
+    )
+
+    cli.main(["test-motor", "--target", "10", "--duration", "5"])
+
+    output = capsys.readouterr().out
+    assert "does NOT" in output
+    assert "physically rotated" in output
+
+
 def test_reports_fail_when_the_result_says_so(mocker) -> None:
     _config(mocker)
     request = MotorTestRequest(

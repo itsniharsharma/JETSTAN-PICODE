@@ -266,6 +266,47 @@ def test_handle_non_telemetry_line_pong_sends_arm_and_records_identity(mocker) -
     assert result.board == "uno"
 
 
+# ---- regression tests: a real, 100%-reproducible race between the
+# heartbeat mechanism and stage transitions (see serial_telemetry.py's
+# own comments at each `last_heartbeat = time.time()` line for the full
+# trace). _read_and_publish_forever calls _tick_test_sequence immediately
+# after _handle_non_telemetry_line, in the very same loop iteration,
+# whenever active_test is not None - with no read in between. Before the
+# fix, last_heartbeat's dataclass default of 0.0 meant the heartbeat
+# check ("now - last_heartbeat >= 1.0") was always true on the very
+# first opportunity, so a redundant STATUS was sent immediately behind
+# ARM; Arduino legitimately replies STATE:ARMED:0 to *both*, and the
+# stale second reply then arrived after the stage had already advanced
+# to awaiting_running - misread as "TEST command rejected". ----
+
+
+def test_arm_does_not_trigger_an_immediate_duplicate_heartbeat_in_the_same_iteration(mocker) -> None:
+    connection = mocker.MagicMock()
+    active = _sequence("awaiting_pong")
+
+    active = _handle_non_telemetry_line(connection, "/tmp/state", active, b"PONG:0.1.0:uno\n")
+    # Simulates exactly what _read_and_publish_forever's own loop body
+    # does immediately afterward, in the same iteration, since active_test
+    # is no longer None: calls _tick_test_sequence right behind it.
+    active = _tick_test_sequence(connection, "/tmp/state", active)
+
+    sent = [call.args[0] for call in connection.write.call_args_list]
+    assert sent == [b"ARM\n"]  # not [b"ARM\n", b"STATUS\n"]
+
+
+def test_test_command_does_not_trigger_an_immediate_duplicate_heartbeat_in_the_same_iteration(
+    mocker,
+) -> None:
+    connection = mocker.MagicMock()
+    active = _sequence("awaiting_armed")
+
+    active = _handle_non_telemetry_line(connection, "/tmp/state", active, b"STATE:ARMED:0\n")
+    active = _tick_test_sequence(connection, "/tmp/state", active)
+
+    sent = [call.args[0] for call in connection.write.call_args_list]
+    assert sent == [b"TEST:10:5\n"]  # not [b"TEST:10:5\n", b"STATUS\n"]
+
+
 def test_handle_non_telemetry_line_ignores_unrelated_line_while_awaiting_pong(mocker) -> None:
     connection = mocker.MagicMock()
     active = _sequence("awaiting_pong")

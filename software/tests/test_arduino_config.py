@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -129,6 +130,43 @@ def test_flash_retry_delay_seconds_is_configurable(monkeypatch: pytest.MonkeyPat
     monkeypatch.setenv("ARDUINO_FLASH_RETRY_DELAY_SECONDS", "10")
 
     assert ArduinoConfig.from_env().flash_retry_delay_seconds == 10
+
+
+# --- regression test: a standalone `jetstan-ev` invocation (not started
+# by systemd) must see the same production config the systemd-launched
+# agent gets for free via EnvironmentFile= ---
+
+
+def test_from_env_picks_up_values_from_the_production_env_file(
+    tmp_path, mocker, monkeypatch
+) -> None:
+    _clear_arduino_env(monkeypatch)
+    prod_file = tmp_path / "agent.env"
+    prod_file.write_text(
+        "ARDUINO_ENABLED=true\n"
+        "ARDUINO_BOARD=uno\n"
+        "ARDUINO_PORT=auto\n"
+        "ARDUINO_BAUD=115200\n"
+    )
+    mocker.patch("software._dotenv.PRODUCTION_ENV_FILE", prod_file)
+    mocker.patch("software._dotenv._LOCAL_ENV_FILE", tmp_path / "does-not-exist.env")
+
+    try:
+        from software._dotenv import load_config_env
+
+        load_config_env()
+        config = ArduinoConfig.from_env()
+
+        assert config.enabled is True
+        assert config.board == "uno"
+        assert config.port == "auto"
+        assert config.baud == 115200
+    finally:
+        # load_dotenv() writes os.environ directly - monkeypatch does not
+        # track/auto-revert that, so these must be cleaned up explicitly
+        # to avoid leaking into later tests in the same session.
+        for name in ("ARDUINO_ENABLED", "ARDUINO_BOARD", "ARDUINO_PORT", "ARDUINO_BAUD"):
+            os.environ.pop(name, None)
 
 
 def test_from_env_reads_explicit_values(monkeypatch: pytest.MonkeyPatch) -> None:

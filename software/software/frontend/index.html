@@ -264,7 +264,7 @@
         </div>
         <div class="speed-control metric">
           <div class="label" style="justify-content:center">Motor Speed</div>
-          <input type="range" id="motor-speed-slider" min="0" max="100" value="20">
+          <input type="range" id="motor-speed-slider" min="0" max="95" value="20">
           <div class="slider-value"><span id="motor-speed-value">20</span><span class="unit">%</span></div>
           <div class="status" id="motor-speed-status" style="margin-top:4px"></div>
         </div>
@@ -432,12 +432,21 @@
   }
 
   // Motor speed slider: local input events update the number instantly;
-  // only "change" (drag released / arrow-key committed) actually POSTs -
-  // sending a request per pixel of drag would flood the state file this
-  // hands off to the agent through (see software/sensors/motor_control.py).
+  // only "change" (drag released / arrow-key committed) POSTs immediately.
+  // The backend now drives the same bounded ARM->TEST->SAFE sequence
+  // jetstan-ev test-motor uses (see software/test/server.py) - firmware
+  // always auto-stops each request on its own within a few seconds, so
+  // RENEWAL_INTERVAL_MS re-sends the slider's current value periodically
+  // while held, well before that window closes, to make "holding" the
+  // slider feel continuous without ever asking firmware for anything
+  // open-ended.
   async function initMotorSpeed() {
     const slider = document.getElementById("motor-speed-slider");
     const valueLabel = document.getElementById("motor-speed-value");
+    const statusLabel = document.getElementById("motor-speed-status");
+    const RENEWAL_INTERVAL_MS = 3000;
+    let statusResetTimer = null;
+    let renewalTimer = null;
 
     try {
       const response = await fetch("/motor/speed");
@@ -450,13 +459,6 @@
       // no prior command yet (or server unreachable) - keep the default
     }
 
-    slider.addEventListener("input", () => {
-      valueLabel.textContent = slider.value;
-    });
-
-    const statusLabel = document.getElementById("motor-speed-status");
-    let statusResetTimer = null;
-
     function showMotorStatus(text, isError) {
       statusLabel.textContent = text;
       statusLabel.className = isError ? "status stale" : "status live";
@@ -466,22 +468,41 @@
       }, 4000);
     }
 
-    slider.addEventListener("change", async () => {
+    async function sendCurrentSpeed() {
+      const speedPercent = Number(slider.value);
       try {
         const response = await fetch("/motor/speed", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ speed_percent: Number(slider.value) }),
+          body: JSON.stringify({ speed_percent: speedPercent }),
         });
         if (!response.ok) {
           const body = await response.json().catch(() => ({}));
           showMotorStatus(body.detail || `command failed (${response.status})`, true);
           return;
         }
-        showMotorStatus("sent", false);
+        showMotorStatus(speedPercent === 0 ? "stopped" : "running", false);
       } catch (err) {
         showMotorStatus("connection error", true);
       }
+    }
+
+    function syncRenewal() {
+      clearInterval(renewalTimer);
+      renewalTimer = Number(slider.value) > 0 ? setInterval(sendCurrentSpeed, RENEWAL_INTERVAL_MS) : null;
+    }
+
+    slider.addEventListener("input", () => {
+      valueLabel.textContent = slider.value;
+    });
+
+    slider.addEventListener("change", async () => {
+      await sendCurrentSpeed();
+      syncRenewal();
+    });
+
+    window.addEventListener("beforeunload", () => {
+      clearInterval(renewalTimer);
     });
   }
 

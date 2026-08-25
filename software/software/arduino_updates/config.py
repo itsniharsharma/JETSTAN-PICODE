@@ -4,7 +4,10 @@ Values are expected to arrive via ``/etc/jetstan/agent.env`` - the same
 ``EnvironmentFile=`` the systemd unit already loads for MQTT settings -
 so enabling this feature is an env-var + restart, never a reinstall or
 a code change. See ``jetstan_agent/templates/agent.env.example`` for
-the documented variables.
+the documented variables. This holds equally for the systemd-launched
+agent *and* for a standalone invocation of this package's own
+``jetstan-ev`` console script (see ``software/_dotenv.py``, which is
+what actually reads that file for a process systemd never touches).
 """
 
 from __future__ import annotations
@@ -14,16 +17,10 @@ from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
 
-from dotenv import load_dotenv
-
+from software._dotenv import load_config_env
 from software.arduino_updates.exceptions import UnsupportedBoardError
 
-# Mirrors jetstan_agent/config.py: a no-op in production (systemd already
-# populates the environment via EnvironmentFile=), convenient for local
-# dev. Explicit path (software/.env), not a bare load_dotenv() relying
-# on upward search from cwd - this module is three levels under the
-# software/ project root regardless of the calling process's cwd.
-load_dotenv(Path(__file__).resolve().parent.parent.parent / ".env")
+load_config_env()
 
 _ENV_ENABLED = "ARDUINO_ENABLED"
 _ENV_BOARD = "ARDUINO_BOARD"

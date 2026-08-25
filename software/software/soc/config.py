@@ -2,9 +2,10 @@
 
 Mirrors ``software/arduino_updates/config.py``'s pattern: every tunable
 has a documented default, real environment variables always win, and
-``.env`` is loaded automatically for local development (a no-op in
-production, where systemd's ``EnvironmentFile=`` already populates the
-environment).
+configuration is loaded automatically via ``software/_dotenv.py`` - the
+production ``/etc/jetstan/agent.env`` for both the systemd-launched
+agent and any standalone console script, then a local ``software/.env``
+for developer convenience.
 """
 
 from __future__ import annotations
@@ -14,13 +15,9 @@ from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
 
-from dotenv import load_dotenv
+from software._dotenv import load_config_env
 
-# Explicit path (software/.env), not a bare load_dotenv() relying on
-# upward search from cwd - see arduino_updates/config.py's comment for
-# why (this module is likewise three levels under the software/ project
-# root regardless of the calling process's cwd).
-load_dotenv(Path(__file__).resolve().parent.parent.parent / ".env")
+load_config_env()
 
 _ENV_MODEL_PATH = "SOC_MODEL_PATH"
 _ENV_ROLLING_WINDOW_SIZE = "SOC_ROLLING_WINDOW_SIZE"

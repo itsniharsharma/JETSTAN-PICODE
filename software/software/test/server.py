@@ -12,6 +12,8 @@ as JSON, which the dashboard polls.
 
 from __future__ import annotations
 
+# DOCKER-CACHE-TEST-HARMLESS-CHANGE - temporary, will be reverted immediately after the cache-comparison build.
+
 import logging
 import threading
 import time
@@ -28,9 +30,11 @@ from software.gen_sample.simulator import SensorSample, SensorSimulator
 from software.logic.calculations import BatteryState, process_sample
 from software.sensors.motor_control import (
     MAX_SPEED_PERCENT,
+    MAX_TEST_DURATION_SECONDS,
+    MAX_TEST_TARGET_PERCENT,
     MIN_SPEED_PERCENT,
-    read_pending_command,
-    write_speed_command,
+    MIN_TEST_TARGET_PERCENT,
+    write_test_request,
 )
 from software.sensors.telemetry_store import read_latest_telemetry
 from software.soc.api import router as soc_router
@@ -66,6 +70,7 @@ app.state.simulator = SensorSimulator()
 app.state.battery_state = BatteryState()
 app.state.latest_reading = None
 app.state.lock = threading.Lock()
+app.state.last_motor_speed_percent = None
 
 # Load the SOC model once, here at startup - never per-prediction. This
 # process has no lifespan hook of its own (unlike software/soc/api.py
@@ -144,17 +149,36 @@ class MotorSpeedRequest(BaseModel):
 
 
 @app.post("/motor/speed")
-def set_motor_speed(request: MotorSpeedRequest) -> dict:
-    """Record a desired motor speed for the agent's serial telemetry
-    thread to forward to the Arduino - see
-    ``software/sensors/motor_control.py`` for why this goes through a
-    shared file instead of talking to the serial port directly (this
-    process doesn't own it; ``jetstan_agent`` does).
+def set_motor_speed(request: Request, body: MotorSpeedRequest) -> dict:
+    """Drive the Arduino's existing bounded ARM->TEST->SAFE sequence at the
+    requested speed - the same protocol ``jetstan-ev test-motor`` already
+    uses successfully (see ``serial_telemetry.py``). This dashboard used to
+    write a raw ``CMD:{"speed":N}`` line instead
+    (``motor_control.write_speed_command``), but ``motor_test.ino`` has no
+    handler for that command at all - it was silently ignored on every
+    single request, which is why the slider always reported "sent" while
+    the motor never moved. Reusing the bounded test sequence means every
+    request auto-stops on its own within ``MAX_TEST_DURATION_SECONDS``
+    (a firmware-enforced limit, not just a Python-side one); the
+    dashboard's own JS re-issues this call every few seconds to simulate a
+    continuous hold (see frontend/index.html) rather than asking firmware
+    for anything open-ended.
+
+    ``speed_percent == 0`` means "stop": no new test is requested, and
+    whatever's currently running expires on its own regardless, since
+    nothing here ever runs longer than the bounded test window.
     """
+    if body.speed_percent == 0:
+        request.app.state.last_motor_speed_percent = 0
+        return {"speed_percent": 0, "status": "stopping"}
+
+    target_percent = min(max(body.speed_percent, MIN_TEST_TARGET_PERCENT), MAX_TEST_TARGET_PERCENT)
     try:
-        command = write_speed_command(ArduinoConfig.from_env().state_dir, request.speed_percent)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        write_test_request(
+            ArduinoConfig.from_env().state_dir,
+            target_percent=target_percent,
+            duration_seconds=MAX_TEST_DURATION_SECONDS,
+        )
     except OSError as exc:
         # Most likely cause: this process isn't running as (or in the
         # group of) the state directory's owner. jetstan-agent.service
@@ -164,7 +188,7 @@ def set_motor_speed(request: MotorSpeedRequest) -> dict:
         # (e.g. `pi`) can fail to write here even though the request
         # itself was perfectly valid. Surfaced explicitly rather than
         # left as an opaque 500 with no clue what actually happened.
-        logger.error("Failed to write motor command: %s", exc)
+        logger.error("Failed to write motor test request: %s", exc)
         raise HTTPException(
             status_code=500,
             detail=(
@@ -174,14 +198,18 @@ def set_motor_speed(request: MotorSpeedRequest) -> dict:
                 "the account that owns it."
             ),
         ) from exc
-    return {"speed_percent": command.speed_percent, "timestamp": command.timestamp}
+    request.app.state.last_motor_speed_percent = target_percent
+    return {"speed_percent": target_percent, "status": "requested"}
 
 
 @app.get("/motor/speed")
-def get_motor_speed() -> dict:
-    """The last speed commanded from this (or any) dashboard session -
-    lets a freshly loaded page sync its slider instead of guessing."""
-    command = read_pending_command(ArduinoConfig.from_env().state_dir)
-    if command is None:
-        return {"speed_percent": None}
-    return {"speed_percent": command.speed_percent, "timestamp": command.timestamp}
+def get_motor_speed(request: Request) -> dict:
+    """The last speed requested from this dashboard session - lets a
+    freshly loaded page sync its slider instead of guessing.
+
+    In-memory only, not read back from the request state file: the
+    bounded test request this now drives is itself short-lived and
+    self-expiring, so there's no meaningful "current" value left on disk
+    to recover once this process has restarted anyway.
+    """
+    return {"speed_percent": request.app.state.last_motor_speed_percent}
