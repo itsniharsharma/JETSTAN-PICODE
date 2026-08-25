@@ -51,6 +51,54 @@ def test_deploy_reports_success(mocker) -> None:
     assert request.call_args.kwargs["json"]["batch"] == "QA"
 
 
+def test_deploy_defaults_artifact_to_pypi(mocker) -> None:
+    """Requirement 27: --artifact is never required, and its absence
+    must mean 'pypi', matching cloud-logics' own DeployRequest default -
+    every existing `jetstan deploy` invocation before this feature
+    existed must keep behaving identically."""
+    request = mocker.patch(
+        "jetstan_cli.api_client.httpx.request",
+        return_value=_response(200, {"release": "2.5.0", "matched_device_count": 3, "published": True}),
+    )
+
+    runner.invoke(app, ["deploy", "--release", "2.5.0", "--batch", "QA"])
+
+    assert request.call_args.kwargs["json"]["artifact_type"] == "pypi"
+
+
+def test_deploy_artifact_docker_produces_the_correct_api_request(mocker) -> None:
+    """Requirement 26: --artifact docker maps to artifact_type: "docker"
+    in the request body cloud-logics' POST /deploy expects."""
+    request = mocker.patch(
+        "jetstan_cli.api_client.httpx.request",
+        return_value=_response(
+            200, {"release": "0.1.12", "matched_device_count": 2, "published": True}
+        ),
+    )
+
+    result = runner.invoke(
+        app, ["deploy", "--batch", "BATCH-001", "--release", "0.1.12", "--artifact", "docker"]
+    )
+
+    assert result.exit_code == 0
+    body = request.call_args.kwargs["json"]
+    assert body["release"] == "0.1.12"
+    assert body["artifact_type"] == "docker"
+    assert body["batch"] == "BATCH-001"
+
+
+def test_deploy_rejects_an_unknown_artifact_value(mocker) -> None:
+    request = mocker.patch("jetstan_cli.api_client.httpx.request")
+
+    result = runner.invoke(
+        app, ["deploy", "--release", "0.1.12", "--batch", "QA", "--artifact", "npm"]
+    )
+
+    assert result.exit_code == 1
+    assert "--artifact" in result.output
+    request.assert_not_called()
+
+
 def test_deploy_composes_multiple_filters(mocker) -> None:
     request = mocker.patch(
         "jetstan_cli.api_client.httpx.request",
