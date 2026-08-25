@@ -31,6 +31,7 @@ DEFAULT_POSTGRES_PORT = 5432
 DEFAULT_POSTGRES_SSLMODE = "require"
 DEFAULT_MQTT_PORT = 8883  # HiveMQ Cloud TLS port
 DEFAULT_MQTT_TOPIC = "jetstan/demo/update"
+DEFAULT_GHCR_REGISTRY = "ghcr.io"
 
 _ENV_APP_HOST = "CLOUD_LOGICS_HOST"
 _ENV_APP_PORT = "CLOUD_LOGICS_PORT"
@@ -46,6 +47,9 @@ _ENV_MQTT_PORT = "MQTT_PORT"
 _ENV_MQTT_USERNAME = "MQTT_USERNAME"
 _ENV_MQTT_PASSWORD = "MQTT_PASSWORD"
 _ENV_MQTT_TOPIC = "MQTT_TOPIC"
+_ENV_GHCR_REGISTRY = "GHCR_REGISTRY"
+_ENV_GHCR_IMAGE = "GHCR_IMAGE"
+_ENV_GHCR_TOKEN = "GHCR_TOKEN"
 
 
 class ConfigError(RuntimeError):
@@ -173,4 +177,54 @@ class MQTTConfig:
             username=username,
             password=password,
             topic=os.environ.get(_ENV_MQTT_TOPIC, DEFAULT_MQTT_TOPIC),
+        )
+
+
+@dataclass(frozen=True)
+class GHCRConfig:
+    """Settings for the private GHCR package Docker/GHCR releases
+    resolve against (Phase 2A: validation only - see
+    ``deployment_engine/adapters/ghcr_release_validator.py``; nothing
+    wires this into a live deployment yet - see ``api/deploy.py``'s own
+    501 for ``artifact_type="docker"``).
+
+    Deliberately not read anywhere by default (unlike ``PostgresConfig``,
+    computed once at app startup): same reasoning as ``MQTTConfig``
+    above - this is needed only by one not-yet-enabled feature, so a
+    missing/misconfigured value must never stop the rest of the service
+    from starting.
+
+    ``registry``/``image`` are non-secret (they're literally embedded in
+    every image reference this feature would ever construct or log);
+    ``token`` is a GitHub Personal Access Token (``read:packages`` scope)
+    and has no default - the same "secrets never default, never get
+    committed" convention as ``PostgresConfig``/``MQTTConfig``.
+    """
+
+    registry: str
+    image: str
+    token: str
+
+    @classmethod
+    def from_env(cls) -> "GHCRConfig":
+        image = os.environ.get(_ENV_GHCR_IMAGE)
+        token = os.environ.get(_ENV_GHCR_TOKEN)
+
+        missing = [
+            name
+            for name, value in (
+                (_ENV_GHCR_IMAGE, image),
+                (_ENV_GHCR_TOKEN, token),
+            )
+            if not value
+        ]
+        if missing:
+            raise ConfigError(
+                f"Missing required environment variable(s): {', '.join(missing)}"
+            )
+
+        return cls(
+            registry=os.environ.get(_ENV_GHCR_REGISTRY, DEFAULT_GHCR_REGISTRY),
+            image=image,
+            token=token,
         )

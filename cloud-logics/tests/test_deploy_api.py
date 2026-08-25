@@ -232,6 +232,156 @@ def test_deploy_end_to_end_validates_software_and_publishes_software_available(
     assert published_payload["type"] != "ota.available"
 
 
+def test_deploy_omits_artifact_type_defaults_to_pypi_and_behaves_as_before(client) -> None:
+    """Requirement 11: the default artifact_type is 'pypi' - a request
+    that never mentions the field at all (every caller before this
+    feature existed) must behave identically to one that says
+    artifact_type='pypi' explicitly."""
+    test_client, fake_engine = client
+
+    response = test_client.post("/deploy", json={"release": "2.5.0", "batch": "QA"})
+
+    assert response.status_code == 200
+    assert response.json() == {"release": "2.5.0", "matched_device_count": 3, "published": True}
+    assert len(fake_engine.calls) == 1
+
+
+def _set_ghcr_env(monkeypatch) -> None:
+    monkeypatch.setenv("GHCR_IMAGE", "itsniharsharma/jetstan-edge")
+    monkeypatch.setenv("GHCR_TOKEN", "ghp_fakeTestTokenNeverRealDoNotFlag")  # noqa: S105
+
+
+def test_deploy_end_to_end_resolves_docker_image_and_publishes_software_docker_available(
+    monkeypatch, mocker
+) -> None:
+    """_build_engine's real (non-overridden) wiring, not _FakeEngine -
+    proves a real `jetstan deploy --artifact docker` request resolves
+    the image/digest against GHCR (never PyPI) and publishes
+    'software.docker_available' (never 'software.available' or
+    'ota.available') for the matched batch, end to end. Mirrors
+    test_deploy_end_to_end_validates_software_and_publishes_software_available
+    above, one artifact type over."""
+    monkeypatch.setenv("MQTT_HOST", "broker.example.com")
+    monkeypatch.setenv("MQTT_USERNAME", "u")
+    monkeypatch.setenv("MQTT_PASSWORD", "p")
+    _set_ghcr_env(monkeypatch)
+    mocker.patch("cloud_logics.api.deploy.PostgresDeviceSelector", _FakeDeviceSelector)
+
+    digest = "sha256:" + "cd" * 32
+    ghcr_response = mocker.MagicMock()
+    ghcr_response.headers = {"Docker-Content-Digest": digest}
+    ghcr_response.__enter__.return_value = ghcr_response
+    urlopen = mocker.patch(
+        "cloud_logics.deployment_engine.adapters.ghcr_release_validator.urllib.request.urlopen",
+        return_value=ghcr_response,
+    )
+    publish_single = mocker.patch(
+        "cloud_logics.deployment_engine.adapters.mqtt_deployment_publisher.mqtt_publish.single"
+    )
+
+    from cloud_logics.main import app
+
+    with TestClient(app) as test_client:
+        response = test_client.post(
+            "/deploy",
+            json={
+                "release": "0.1.12",
+                "artifact_type": "docker",
+                "batch": "MFG-20260808-L01",
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"release": "0.1.12", "matched_device_count": 1, "published": True}
+
+    request = urlopen.call_args.args[0]
+    assert request.get_method() == "HEAD"
+    assert "itsniharsharma/jetstan-edge" in request.full_url
+
+    published_payload = json.loads(publish_single.call_args.kwargs["payload"])
+    assert published_payload == {
+        "type": "software.docker_available",
+        "version": "0.1.12",
+        "image": "ghcr.io/itsniharsharma/jetstan-edge:0.1.12",
+        "digest": digest,
+    }
+
+
+def test_docker_deployment_never_publishes_software_available(monkeypatch, mocker) -> None:
+    """Requirement 10: a Docker artifact must never be able to trigger
+    the existing PyPI-oriented 'software.available' message - proven
+    end to end, not just "the type field differs," but that the exact
+    value 'software.available' never appears in what got published."""
+    monkeypatch.setenv("MQTT_HOST", "broker.example.com")
+    monkeypatch.setenv("MQTT_USERNAME", "u")
+    monkeypatch.setenv("MQTT_PASSWORD", "p")
+    _set_ghcr_env(monkeypatch)
+    mocker.patch("cloud_logics.api.deploy.PostgresDeviceSelector", _FakeDeviceSelector)
+
+    ghcr_response = mocker.MagicMock()
+    ghcr_response.headers = {"Docker-Content-Digest": "sha256:" + "ef" * 32}
+    ghcr_response.__enter__.return_value = ghcr_response
+    mocker.patch(
+        "cloud_logics.deployment_engine.adapters.ghcr_release_validator.urllib.request.urlopen",
+        return_value=ghcr_response,
+    )
+    publish_single = mocker.patch(
+        "cloud_logics.deployment_engine.adapters.mqtt_deployment_publisher.mqtt_publish.single"
+    )
+
+    from cloud_logics.main import app
+
+    with TestClient(app) as test_client:
+        response = test_client.post(
+            "/deploy", json={"release": "0.1.12", "artifact_type": "docker", "batch": "QA"}
+        )
+
+    assert response.status_code == 200
+    published_payload = json.loads(publish_single.call_args.kwargs["payload"])
+    assert published_payload["type"] == "software.docker_available"
+    assert published_payload["type"] != "software.available"
+
+
+def test_docker_deployment_returns_503_when_ghcr_not_configured(monkeypatch) -> None:
+    """Same fail-fast-on-missing-config contract MQTT already has (see
+    test_deploy_returns_503_when_mqtt_not_configured) - a Docker request
+    with no GHCR_IMAGE/GHCR_TOKEN configured must not proceed."""
+    monkeypatch.setenv("MQTT_HOST", "broker.example.com")
+    monkeypatch.setenv("MQTT_USERNAME", "u")
+    monkeypatch.setenv("MQTT_PASSWORD", "p")
+    monkeypatch.delenv("GHCR_IMAGE", raising=False)
+    monkeypatch.delenv("GHCR_TOKEN", raising=False)
+    from cloud_logics.main import app
+
+    with TestClient(app) as test_client:
+        response = test_client.post(
+            "/deploy", json={"release": "0.1.12", "artifact_type": "docker", "batch": "QA"}
+        )
+
+    assert response.status_code == 503
+    assert "unavailable" in response.json()["detail"]
+
+
+def test_deploy_rejects_an_unknown_artifact_type_with_422(client) -> None:
+    """Explicit and safe (per this feature's own design requirement): an
+    artifact_type outside {"pypi", "docker"} is a validation error, not
+    silently treated as either known value. Uses the `client` fixture
+    (dependency_overrides in place) rather than the real _build_engine,
+    same reasoning as every other pure-validation test in this file
+    (e.g. test_deploy_returns_422_when_no_filters_given) - Pydantic body
+    validation and dependency resolution aren't strictly ordered by
+    FastAPI, so a test of body validation alone must not depend on
+    real MQTT/Postgres config succeeding too."""
+    test_client, fake_engine = client
+
+    response = test_client.post(
+        "/deploy", json={"release": "0.1.12", "artifact_type": "npm", "batch": "QA"}
+    )
+
+    assert response.status_code == 422
+    assert fake_engine.calls == []
+
+
 def test_no_list_or_show_endpoints_exist() -> None:
     """Explicit proof the deployment-list/show API surface is gone."""
     from cloud_logics.main import app

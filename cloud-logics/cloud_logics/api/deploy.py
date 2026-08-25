@@ -17,13 +17,15 @@ new resource's location.
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from psycopg_pool import AsyncConnectionPool
 from pydantic import BaseModel
 
-from cloud_logics.config.settings import ConfigError, MQTTConfig
+from cloud_logics.config.settings import ConfigError, GHCRConfig, MQTTConfig
 from cloud_logics.core.dependencies import get_db_pool
+from cloud_logics.deployment_engine.adapters.ghcr_release_validator import GHCRReleaseValidator
 from cloud_logics.deployment_engine.adapters.mqtt_deployment_publisher import MqttDeploymentPublisher
 from cloud_logics.deployment_engine.adapters.postgres_device_selector import PostgresDeviceSelector
 from cloud_logics.deployment_engine.adapters.pypi_release_validator import PyPIReleaseValidator
@@ -33,6 +35,7 @@ from cloud_logics.deployment_engine.errors import (
     NoMatchingDevicesError,
     ReleaseNotFoundError,
 )
+from cloud_logics.deployment_engine.ports import ReleaseValidatorPort
 from cloud_logics.deployment_engine.service import DeploymentEngine
 
 router = APIRouter(prefix="/deploy", tags=["deploy"])
@@ -49,19 +52,46 @@ router = APIRouter(prefix="/deploy", tags=["deploy"])
 _VEHICLE_SOFTWARE_PACKAGE_NAME = "jetstan_ev_software"
 
 
-def _build_engine(pool: AsyncConnectionPool = Depends(get_db_pool)) -> DeploymentEngine:
+class DeployRequest(BaseModel):
+    release: str
+    # "pypi" is the default so every existing caller (none of whom send
+    # this field at all) keeps deploying exactly as before - see this
+    # module's own docstring update below and cloud-logics/tests/
+    # test_deploy_api.py's explicit test for this default.
+    artifact_type: Literal["pypi", "docker"] = "pypi"
+    batch: str | None = None
+    division: str | None = None
+    subdivision: str | None = None
+    model: str | None = None
+    mfg_after: datetime | None = None
+
+
+def _build_engine(
+    request: DeployRequest, pool: AsyncConnectionPool = Depends(get_db_pool)
+) -> DeploymentEngine:
     """Composition root: the one place concrete infrastructure is wired
     into the engine's ports.
 
-    ``MQTTConfig`` is read fresh here rather than once at app startup
-    (contrast with ``PostgresConfig``, computed once in ``main.py``'s
-    lifespan): Postgres is load-bearing for nearly every route this
-    service has; MQTT is needed only by this one feature. Requiring
-    MQTT credentials just to start the whole service (or to serve
-    ``/health``, ``/batches``, ``/devices/provision``, none of which
-    touch MQTT) would be exactly the kind of accidental coupling this
-    module's design review explicitly checks for. A missing MQTT config
-    surfaces as a clear 503 on this feature alone, not a failure to start.
+    Declaring ``request: DeployRequest`` here (the same model the route
+    function below also declares) is a supported FastAPI pattern, not a
+    double body-read: FastAPI parses the request body once and hands
+    the same parsed instance to every function in the dependency tree
+    that asks for it. This is what lets artifact selection - which
+    ``ReleaseValidatorPort`` implementation gets wired in - live entirely
+    in this one composition-root function, exactly where every other
+    "which adapter" decision already lives, rather than a second
+    ad-hoc branch in the route body.
+
+    ``MQTTConfig``/``GHCRConfig`` are read fresh here rather than once
+    at app startup (contrast with ``PostgresConfig``, computed once in
+    ``main.py``'s lifespan): Postgres is load-bearing for nearly every
+    route this service has; MQTT/GHCR are needed only by this one
+    feature. Requiring their credentials just to start the whole
+    service (or to serve ``/health``, ``/batches``,
+    ``/devices/provision``, none of which touch either) would be
+    exactly the kind of accidental coupling this module's design
+    review explicitly checks for. A missing config surfaces as a clear
+    503 on this feature alone, not a failure to start.
     """
     try:
         mqtt_config = MQTTConfig.from_env()
@@ -70,20 +100,26 @@ def _build_engine(pool: AsyncConnectionPool = Depends(get_db_pool)) -> Deploymen
             status_code=503, detail=f"Deployment engine unavailable: {exc}"
         ) from exc
 
+    if request.artifact_type == "docker":
+        try:
+            ghcr_config = GHCRConfig.from_env()
+        except ConfigError as exc:
+            raise HTTPException(
+                status_code=503, detail=f"Docker/GHCR deployment unavailable: {exc}"
+            ) from exc
+        release_validator: ReleaseValidatorPort = GHCRReleaseValidator(
+            registry=ghcr_config.registry,
+            image=ghcr_config.image,
+            token=ghcr_config.token,
+        )
+    else:
+        release_validator = PyPIReleaseValidator(package_name=_VEHICLE_SOFTWARE_PACKAGE_NAME)
+
     return DeploymentEngine(
-        release_validator=PyPIReleaseValidator(package_name=_VEHICLE_SOFTWARE_PACKAGE_NAME),
+        release_validator=release_validator,
         device_selector=PostgresDeviceSelector(pool),
         publisher=MqttDeploymentPublisher(mqtt_config),
     )
-
-
-class DeployRequest(BaseModel):
-    release: str
-    batch: str | None = None
-    division: str | None = None
-    subdivision: str | None = None
-    model: str | None = None
-    mfg_after: datetime | None = None
 
 
 class DeployResponse(BaseModel):

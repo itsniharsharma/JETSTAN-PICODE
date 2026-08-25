@@ -13,6 +13,12 @@ validates against - that's the composition root's decision (see
 ``jetstan_ev_software`` for ``POST /deploy``). Keeping the package
 identity out of this file is what lets the same adapter serve a future
 agent-release validation path without duplicating this class.
+
+Sibling to ``adapters/ghcr_release_validator.py`` - both implement the
+same ``ReleaseValidatorPort.resolve()`` contract. A PyPI release has no
+image reference or content digest of its own, so this adapter's own
+``ReleaseArtifact`` always carries ``image=None``/``digest=None`` -
+that's what a PyPI release *is*, not a gap to fill in later.
 """
 
 from __future__ import annotations
@@ -20,6 +26,8 @@ from __future__ import annotations
 import asyncio
 import urllib.error
 import urllib.request
+
+from cloud_logics.deployment_engine.domain import ARTIFACT_TYPE_PYPI, ReleaseArtifact
 
 _PYPI_VERSION_URL = "https://pypi.org/pypi/{package}/{version}/json"
 _REQUEST_TIMEOUT_SECONDS = 10
@@ -32,7 +40,7 @@ class PyPIReleaseValidator:
     def __init__(self, package_name: str) -> None:
         self._package_name = package_name
 
-    async def release_exists(self, version: str) -> bool:
+    async def resolve(self, version: str) -> ReleaseArtifact | None:
         # urllib.request.urlopen is blocking; this is an async FastAPI
         # service, so the call runs on a worker thread rather than
         # stalling the event loop for the duration of a network round
@@ -40,7 +48,10 @@ class PyPIReleaseValidator:
         # control_plane_client.py keeps its one-shot HTTP call this
         # simple (stdlib, no new dependency) while still respecting the
         # caller's concurrency model.
-        return await asyncio.to_thread(self._check_sync, version)
+        exists = await asyncio.to_thread(self._check_sync, version)
+        if not exists:
+            return None
+        return ReleaseArtifact(version=version, artifact_type=ARTIFACT_TYPE_PYPI)
 
     def _check_sync(self, version: str) -> bool:
         """A definitive 404 means "not published" (False). Anything else

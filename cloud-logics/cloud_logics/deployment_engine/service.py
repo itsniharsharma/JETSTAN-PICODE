@@ -55,7 +55,8 @@ class DeploymentEngine:
     publisher: DeploymentPublisherPort
 
     async def deploy(self, *, release_version: str, filters: DeploymentFilters) -> DeploymentResult:
-        if not await self.release_validator.release_exists(release_version):
+        artifact = await self.release_validator.resolve(release_version)
+        if artifact is None:
             raise ReleaseNotFoundError(f"Release '{release_version}' is not published.")
 
         if filters.is_empty():
@@ -67,10 +68,11 @@ class DeploymentEngine:
         if not matched:
             raise NoMatchingDevicesError("No devices match the given filters.")
 
-        published = await self.publisher.publish(release_version=release_version)
+        published = await self.publisher.publish(artifact=artifact)
 
         return DeploymentResult(
-            release_version=release_version,
+            release_version=artifact.version,
             matched_device_count=len(matched),
             published=published,
+            artifact=artifact,
         )

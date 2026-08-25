@@ -16,15 +16,24 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from cloud_logics.deployment_engine.domain import DeploymentFilters, MatchedDevice
+from cloud_logics.deployment_engine.domain import (
+    DeploymentFilters,
+    MatchedDevice,
+    ReleaseArtifact,
+)
 
 
 class ReleaseValidatorPort(Protocol):
-    """Answers "does this release actually exist" - today that means
-    "is it published on PyPI" (see adapters/pypi_release_validator.py),
-    but service.py has no idea that's how the answer is produced."""
+    """Resolves a requested version to the concrete ``ReleaseArtifact``
+    it maps to, or ``None`` if no such release exists - "does this
+    release exist" is exactly "resolve() is not None", but the port can
+    now also carry an image reference and immutable digest for artifact
+    types that have one (Docker/GHCR - see
+    adapters/ghcr_release_validator.py), not just a bare version string
+    (PyPI - see adapters/pypi_release_validator.py). service.py has no
+    idea *how* either answer is produced."""
 
-    async def release_exists(self, version: str) -> bool: ...
+    async def resolve(self, version: str) -> ReleaseArtifact | None: ...
 
 
 class DeviceSelectorPort(Protocol):
@@ -37,9 +46,17 @@ class DeviceSelectorPort(Protocol):
 class DeploymentPublisherPort(Protocol):
     """Publishes the deployment event - reuses the existing OTA runtime's
     own MQTT message contract (see adapters/mqtt_deployment_publisher.py);
-    this port has no idea what "MQTT" even is."""
+    this port has no idea what "MQTT" even is.
 
-    async def publish(self, *, release_version: str) -> bool:
+    Takes the whole resolved ``ReleaseArtifact``, not just a version
+    string: a Docker deployment message needs ``image``/``digest`` too
+    (see mqtt_deployment_publisher.py's own docstring on the two
+    distinct message shapes this produces), and this port has no
+    business deciding which fields matter - that's entirely the
+    adapter's call, keyed off ``artifact.artifact_type``.
+    """
+
+    async def publish(self, *, artifact: ReleaseArtifact) -> bool:
         """True if the publish succeeded, False otherwise - never
         raises, so the engine can report failure as a plain result
         value (DeploymentResult.published), not an exception it has to

@@ -13,6 +13,7 @@ import urllib.error
 import pytest
 
 from cloud_logics.deployment_engine.adapters.pypi_release_validator import PyPIReleaseValidator
+from cloud_logics.deployment_engine.domain import ARTIFACT_TYPE_PYPI, ReleaseArtifact
 
 
 def _http_response(mocker, status: int):
@@ -22,23 +23,30 @@ def _http_response(mocker, status: int):
     return response
 
 
-async def test_returns_true_when_pypi_returns_200(mocker) -> None:
+async def test_resolves_to_a_pypi_artifact_when_pypi_returns_200(mocker) -> None:
     mocker.patch(
         "cloud_logics.deployment_engine.adapters.pypi_release_validator.urllib.request.urlopen",
         return_value=_http_response(mocker, 200),
     )
 
-    assert await PyPIReleaseValidator("jetstan_ev_software").release_exists("2.5.0") is True
+    artifact = await PyPIReleaseValidator("jetstan_ev_software").resolve("2.5.0")
+
+    assert artifact == ReleaseArtifact(version="2.5.0", artifact_type=ARTIFACT_TYPE_PYPI)
+    # A PyPI release has no image reference or digest of its own -
+    # confirmed explicitly, not just left implicit (see domain.py's own
+    # ReleaseArtifact docstring on why these are None, not a gap).
+    assert artifact.image is None
+    assert artifact.digest is None
 
 
-async def test_returns_false_on_a_definitive_404(mocker) -> None:
+async def test_returns_none_on_a_definitive_404(mocker) -> None:
     error = urllib.error.HTTPError(url="http://x", code=404, msg="not found", hdrs=None, fp=None)
     mocker.patch(
         "cloud_logics.deployment_engine.adapters.pypi_release_validator.urllib.request.urlopen",
         side_effect=error,
     )
 
-    assert await PyPIReleaseValidator("jetstan_ev_software").release_exists("9.9.9") is False
+    assert await PyPIReleaseValidator("jetstan_ev_software").resolve("9.9.9") is None
 
 
 async def test_propagates_non_404_http_errors_rather_than_treating_them_as_not_found(mocker) -> None:
@@ -49,7 +57,7 @@ async def test_propagates_non_404_http_errors_rather_than_treating_them_as_not_f
     )
 
     with pytest.raises(urllib.error.HTTPError):
-        await PyPIReleaseValidator("jetstan_ev_software").release_exists("2.5.0")
+        await PyPIReleaseValidator("jetstan_ev_software").resolve("2.5.0")
 
 
 async def test_propagates_connectivity_errors_rather_than_blocking_silently(mocker) -> None:
@@ -62,7 +70,7 @@ async def test_propagates_connectivity_errors_rather_than_blocking_silently(mock
     )
 
     with pytest.raises(urllib.error.URLError):
-        await PyPIReleaseValidator("jetstan_ev_software").release_exists("2.5.0")
+        await PyPIReleaseValidator("jetstan_ev_software").resolve("2.5.0")
 
 
 async def test_checks_the_constructor_supplied_package_name_not_a_hardcoded_one(mocker) -> None:
@@ -75,7 +83,7 @@ async def test_checks_the_constructor_supplied_package_name_not_a_hardcoded_one(
         return_value=_http_response(mocker, 200),
     )
 
-    await PyPIReleaseValidator("jetstan_ev_software").release_exists("0.0.1")
+    await PyPIReleaseValidator("jetstan_ev_software").resolve("0.0.1")
 
     requested_url = urlopen.call_args.args[0]
     assert "jetstan_ev_software" in requested_url

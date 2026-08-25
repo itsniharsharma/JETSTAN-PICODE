@@ -15,7 +15,12 @@ from __future__ import annotations
 
 import pytest
 
-from cloud_logics.deployment_engine.domain import DeploymentFilters, MatchedDevice
+from cloud_logics.deployment_engine.domain import (
+    ARTIFACT_TYPE_PYPI,
+    DeploymentFilters,
+    MatchedDevice,
+    ReleaseArtifact,
+)
 from cloud_logics.deployment_engine.errors import (
     NoFiltersProvidedError,
     NoMatchingDevicesError,
@@ -28,8 +33,10 @@ class FakeReleaseValidator:
     def __init__(self, existing_versions: set[str]) -> None:
         self._existing = existing_versions
 
-    async def release_exists(self, version: str) -> bool:
-        return version in self._existing
+    async def resolve(self, version: str) -> ReleaseArtifact | None:
+        if version not in self._existing:
+            return None
+        return ReleaseArtifact(version=version, artifact_type=ARTIFACT_TYPE_PYPI)
 
 
 class FakeDeviceSelector:
@@ -45,10 +52,10 @@ class FakeDeviceSelector:
 class FakePublisher:
     def __init__(self, should_succeed: bool = True) -> None:
         self.should_succeed = should_succeed
-        self.calls: list[str] = []
+        self.calls: list[ReleaseArtifact] = []
 
-    async def publish(self, *, release_version: str) -> bool:
-        self.calls.append(release_version)
+    async def publish(self, *, artifact: ReleaseArtifact) -> bool:
+        self.calls.append(artifact)
         return self.should_succeed
 
 
@@ -70,7 +77,21 @@ async def test_returns_a_published_result_on_the_happy_path() -> None:
     assert result.release_version == "2.5.0"
     assert result.matched_device_count == 1
     assert result.published is True
-    assert fakes["publisher"].calls == ["2.5.0"]
+    assert fakes["publisher"].calls == [
+        ReleaseArtifact(version="2.5.0", artifact_type=ARTIFACT_TYPE_PYPI)
+    ]
+
+
+async def test_result_carries_the_resolved_artifact() -> None:
+    """The engine's own output now carries the full ReleaseArtifact the
+    validator resolved, not just its version string - see domain.py's
+    DeploymentResult docstring on why this defaults to None elsewhere,
+    but never for a real deploy() call."""
+    engine, _ = _engine()
+
+    result = await engine.deploy(release_version="2.5.0", filters=DeploymentFilters(batch="QA"))
+
+    assert result.artifact == ReleaseArtifact(version="2.5.0", artifact_type=ARTIFACT_TYPE_PYPI)
 
 
 async def test_composes_multiple_filters_with_and() -> None:
