@@ -105,6 +105,28 @@ def test_run_runs_deployment_pipeline_before_starting_the_agent(mocker) -> None:
     agent_cls.return_value.run.assert_called_once()
 
 
+def test_run_reconciles_docker_deployment_state_before_starting_the_agent(mocker) -> None:
+    """Phase 2B: after a reboot, the Docker container state (if any) must
+    be reconciled - same "best-effort, before the MQTT loop starts"
+    convention as _run_deployment_pipeline, and independent of it."""
+    mocker.patch("jetstan_agent.cli.MQTTConfig.from_env", return_value="fake-config")
+    mocker.patch("jetstan_agent.cli._run_deployment_pipeline")
+    reconcile = mocker.patch("jetstan_agent.cli.docker_updater.reconcile_on_startup")
+    agent_cls = mocker.patch("jetstan_agent.cli.JetstanAgent")
+
+    assert _run() == 0
+    reconcile.assert_called_once()
+    agent_cls.return_value.run.assert_called_once()
+
+
+def test_run_never_starts_agent_when_reconcile_is_not_yet_called_on_bad_config(mocker) -> None:
+    mocker.patch("jetstan_agent.cli.MQTTConfig.from_env", side_effect=ConfigError("bad config"))
+    reconcile = mocker.patch("jetstan_agent.cli.docker_updater.reconcile_on_startup")
+
+    assert _run() == 1
+    reconcile.assert_not_called()
+
+
 def test_deployment_pipeline_is_a_no_op_when_software_package_missing(mocker) -> None:
     from jetstan_agent.cli import _run_deployment_pipeline
 

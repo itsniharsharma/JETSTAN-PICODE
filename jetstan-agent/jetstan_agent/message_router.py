@@ -20,7 +20,7 @@ import logging
 import threading
 from typing import Any, Callable
 
-from jetstan_agent import updater
+from jetstan_agent import docker_updater, updater
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +117,56 @@ def _apply_update_and_restart(version: str | None) -> None:
         _update_in_progress.release()
 
 
+# Guards against two "software.docker_available" messages triggering
+# two concurrent Docker deployments against the same container - same
+# reasoning and same atomic-acquire pattern as _update_in_progress
+# above, just a separate lock: an agent self-update and a vehicle-
+# software Docker deployment are unrelated operations that must each be
+# able to proceed independently, never blocked by the other's lock.
+_docker_deployment_in_progress = threading.Lock()
+
+
+def _handle_software_docker_available(command: dict[str, Any]) -> None:
+    """Built into the agent itself, not routed through the optional
+    ``software`` package's ``CUSTOM_HANDLERS`` (unlike
+    ``software.available``, the pip-based equivalent) - a Docker-based
+    vehicle never needs that package installed at all, since the
+    container already contains everything it provides. See
+    ``docker_updater.py``'s own module docstring for the full pull /
+    verify / activate / rollback flow this kicks off.
+    """
+    logger.info("Docker vehicle software update available")
+    image = command.get("image")
+    version = command.get("version")
+    digest = command.get("digest")
+    logger.info("Image: %s Version: %s Digest: %s", image, version, digest)
+
+    if not _docker_deployment_in_progress.acquire(blocking=False):
+        logger.warning(
+            "A Docker deployment is already in progress; ignoring overlapping "
+            "'software.docker_available' message for version %s.",
+            version,
+        )
+        return
+
+    # Mirrors _handle_ota_available's own reasoning: docker_updater's
+    # pull/health-check flow can take a while, so this runs on its own
+    # thread to keep the MQTT network loop (and its keepalive)
+    # unaffected. Unlike the pip-based paths, this never restarts
+    # jetstan-agent's own process - the vehicle software runs in a
+    # separate container, entirely outside this agent.
+    threading.Thread(
+        target=_apply_docker_deployment, args=(image, version, digest), daemon=True
+    ).start()
+
+
+def _apply_docker_deployment(image: str | None, version: str | None, digest: str | None) -> None:
+    try:
+        docker_updater.apply_deployment(image=image, version=version, digest=digest)
+    finally:
+        _docker_deployment_in_progress.release()
+
+
 def _load_custom_handlers() -> dict[str, CommandHandler]:
     """Load application-specific handlers from the top-level ``software`` package.
 
@@ -137,5 +187,6 @@ _HANDLERS: dict[str, CommandHandler] = {
     "restart": _handle_restart,
     "heartbeat": _handle_heartbeat,
     "ota.available": _handle_ota_available,
+    "software.docker_available": _handle_software_docker_available,
     **_load_custom_handlers(),
 }

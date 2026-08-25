@@ -17,7 +17,14 @@ Type=notify
 NotifyAccess=all
 User={user}
 Group={group}
-SupplementaryGroups=dialout
+# docker: grants access to /var/run/docker.sock without unattended sudo
+# on every `docker` CLI call from docker_updater.py (Phase 2C) - see
+# installer.py's own _ensure_docker_group_membership docstring for the
+# honest tradeoff this implies (docker-group membership is
+# root-equivalent host access; there is no narrower standard mechanism
+# for unattended Docker CLI use). Dormant on a device that never
+# receives a software.docker_available message.
+SupplementaryGroups=dialout docker
 EnvironmentFile={environment_file}
 Environment=PIP_CACHE_DIR=/var/cache/jetstan/pip
 ExecStart={exec_start}

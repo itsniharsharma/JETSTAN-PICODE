@@ -74,3 +74,16 @@ def test_purge_both_removes_everything(rig) -> None:
     assert result == 0
     assert not uninstaller.ETC_DIR.exists()
     assert not uninstaller.OPT_DIR.exists()
+
+
+def test_uninstall_never_removes_docker(rig) -> None:
+    """Requirement 15: Docker is shared host infrastructure jetstan-agent
+    only ever provisions, never something it un-provisions - true under
+    every flag combination, including --purge-state (which removes
+    everything else this project owns the lifecycle of)."""
+    for argv in ([], ["--purge-config"], ["--purge-state"], ["--purge-config", "--purge-state"]):
+        rig.clear()
+        result = uninstaller.main(argv)
+
+        assert result == 0
+        assert not any("docker" in " ".join(cmd).lower() for cmd in rig)

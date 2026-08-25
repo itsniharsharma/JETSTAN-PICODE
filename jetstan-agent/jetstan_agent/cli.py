@@ -13,7 +13,7 @@ import argparse
 import logging
 import sys
 
-from jetstan_agent import service_cli
+from jetstan_agent import docker_updater, service_cli
 from jetstan_agent.agent import JetstanAgent
 from jetstan_agent.config import ConfigError, MQTTConfig
 from jetstan_agent.logger import configure_logging
@@ -91,6 +91,7 @@ def _run() -> int:
         return 1
 
     _run_deployment_pipeline()
+    docker_updater.reconcile_on_startup()
 
     JetstanAgent(config=config).run()
     return 0

@@ -39,6 +39,9 @@ _ENV_TOPIC_UPDATE = "MQTT_TOPIC"
 _ENV_LOG_LEVEL = "JETSTAN_LOG_LEVEL"
 _ENV_UPDATE_MAX_ATTEMPTS = "JETSTAN_UPDATE_MAX_ATTEMPTS"
 _ENV_UPDATE_RETRY_DELAY_SECONDS = "JETSTAN_UPDATE_RETRY_DELAY_SECONDS"
+_ENV_DOCKER_IMAGE = "DOCKER_IMAGE"
+_ENV_GHCR_USERNAME = "GHCR_USERNAME"
+_ENV_GHCR_TOKEN = "GHCR_TOKEN"
 
 
 class ConfigError(RuntimeError):
@@ -125,6 +128,61 @@ class MQTTConfig:
             client_id=os.environ.get(_ENV_CLIENT_ID) or _default_client_id(),
             keepalive_seconds=DEFAULT_KEEPALIVE_SECONDS,
             topic_update=os.environ.get(_ENV_TOPIC_UPDATE, DEFAULT_TOPIC_UPDATE),
+        )
+
+
+@dataclass(frozen=True)
+class DockerConfig:
+    """Configuration for Docker/GHCR-based vehicle-software deployment
+    (Phase 2B) - a second, independent deployment path alongside the
+    existing pip-based one (see ``updater.py``). Read fresh whenever a
+    ``software.docker_available`` message arrives (see
+    ``docker_updater.py``), never at import time: a device that never
+    receives one never needs this configured at all, and a missing/bad
+    value must reject that one message, not crash agent startup.
+
+    ``image`` is this device's own configured expected repository (e.g.
+    ``ghcr.io/itsniharsharma/jetstan-edge``, no tag/digest) - the actual
+    security boundary against an untrusted or malformed MQTT message:
+    ``docker_updater.py`` refuses to pull anything whose ``image`` field
+    doesn't exactly match this value, so a compromised or buggy
+    publisher can never redirect a device at an arbitrary registry (see
+    that module's own docstring). ``ghcr_username``/``ghcr_token`` are
+    only ever used for ``docker login``, and only ever passed via
+    subprocess stdin - never a CLI argument, never logged, never part
+    of any exception message (see docker_updater.py's own tests).
+    """
+
+    image: str
+    registry: str
+    ghcr_username: str
+    ghcr_token: str
+
+    @classmethod
+    def from_env(cls) -> "DockerConfig":
+        image = os.environ.get(_ENV_DOCKER_IMAGE)
+        username = os.environ.get(_ENV_GHCR_USERNAME)
+        token = os.environ.get(_ENV_GHCR_TOKEN)
+
+        missing = [
+            name
+            for name, value in (
+                (_ENV_DOCKER_IMAGE, image),
+                (_ENV_GHCR_USERNAME, username),
+                (_ENV_GHCR_TOKEN, token),
+            )
+            if not value
+        ]
+        if missing:
+            raise ConfigError(
+                f"Missing required environment variable(s): {', '.join(missing)}"
+            )
+
+        return cls(
+            image=image,
+            registry=image.split("/", 1)[0],
+            ghcr_username=username,
+            ghcr_token=token,
         )
 
 

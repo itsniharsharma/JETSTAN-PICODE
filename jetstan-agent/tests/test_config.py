@@ -3,7 +3,7 @@
 import pytest
 
 from jetstan_agent import config as config_module
-from jetstan_agent.config import ConfigError, MQTTConfig
+from jetstan_agent.config import ConfigError, DockerConfig, MQTTConfig
 
 
 def _set_required_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -107,3 +107,25 @@ def test_get_update_retry_delay_seconds_default_and_override(
 
     monkeypatch.setenv("JETSTAN_UPDATE_RETRY_DELAY_SECONDS", "45")
     assert config_module.get_update_retry_delay_seconds() == 45
+
+
+def test_docker_config_from_env_reads_all_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DOCKER_IMAGE", "ghcr.io/itsniharsharma/jetstan-edge")
+    monkeypatch.setenv("GHCR_USERNAME", "itsniharsharma")
+    monkeypatch.setenv("GHCR_TOKEN", "ghp_fakeTestTokenNeverRealDoNotFlag")
+
+    config = DockerConfig.from_env()
+
+    assert config.image == "ghcr.io/itsniharsharma/jetstan-edge"
+    assert config.registry == "ghcr.io"
+    assert config.ghcr_username == "itsniharsharma"
+    assert config.ghcr_token == "ghp_fakeTestTokenNeverRealDoNotFlag"
+
+
+def test_docker_config_from_env_raises_when_any_value_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DOCKER_IMAGE", raising=False)
+    monkeypatch.delenv("GHCR_USERNAME", raising=False)
+    monkeypatch.delenv("GHCR_TOKEN", raising=False)
+
+    with pytest.raises(ConfigError):
+        DockerConfig.from_env()

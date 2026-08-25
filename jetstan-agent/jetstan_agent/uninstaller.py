@@ -3,6 +3,19 @@
 Configuration and persistent state are preserved by default (so a
 reinstall doesn't lose credentials or device state); ``--purge-config``
 and ``--purge-state`` opt into removing them explicitly.
+
+Docker Engine (installed by ``installer.py``'s own ``_ensure_docker_installed``,
+Phase 2C) is never touched here, under any flag combination - including
+``--purge-state``, which removes everything else this project owns the
+lifecycle of. Docker is shared host infrastructure this installer only
+ever provisions, never something jetstan-agent owns exclusively: another
+process on the same device may depend on it, and even when nothing else
+does, silently uninstalling a whole container runtime as a side effect
+of removing one systemd service is exactly the kind of surprising,
+hard-to-reverse action this project avoids elsewhere (see this repo's
+own installer.py docstring on rollback discipline, applied here in the
+opposite direction - some things this project provisions are
+deliberately *never* automatically un-provisioned).
 """
 
 from __future__ import annotations
