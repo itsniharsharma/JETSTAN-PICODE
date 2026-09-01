@@ -1,0 +1,107 @@
+name: Publish jetstan-edge image to GHCR
+
+# Phase 1 of the Docker distribution migration (software/README.md's
+# "Docker (Phase 1)" section has the full picture). This workflow only
+# builds, tests, and publishes the jetstan_ev_software container image -
+# nothing here changes MQTT, OTA, jetstan-agent, or cloud-logics, and the
+# existing PyPI release path (jetstan-cli/jetstan_cli/jetstan_deploy.py)
+# is untouched and keeps working exactly as it does today.
+#
+# Trigger: there is no pre-existing GitHub Release or git-tag convention
+# in this repository to hook into - confirmed no .github/ directory
+# existed before this workflow, and every release so far has been a
+# manually-run script publishing straight to PyPI. This workflow mirrors
+# that same "a release is a considered, version-bump-driven action"
+# convention instead of inventing a tag/release flow this repo has never
+# used: it fires on the same signal jetstan_deploy.py itself already
+# treats as authoritative (software/pyproject.toml's version field
+# changing), plus workflow_dispatch for a manual run at any time.
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths:
+      - "software/pyproject.toml"
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE_NAME: jetstan-edge
+
+jobs:
+  build-test-publish:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: software
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python (matches jetstan_ev_software's own requires-python)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Read version from pyproject.toml
+        id: version
+        run: |
+          VERSION=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Building jetstan_ev_software version: $VERSION"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Runs the existing test suite as part of building the Dockerfile's
+      # `test` stage (see software/Dockerfile) - a failing test fails this
+      # step, which stops the workflow before anything is published.
+      - name: Build test stage (runs the existing pytest suite)
+        run: docker buildx build --target test -t jetstan-edge:test-gate .
+
+      # Built natively for linux/amd64 (the runner's own architecture) so
+      # it can actually be run and smoke-tested here - the arm64 image
+      # published below uses the identical Dockerfile/build context, just
+      # cross-built via QEMU, so this amd64 run is a faithful proxy for it.
+      - name: Build runtime image for local smoke test (linux/amd64)
+        run: docker buildx build --target runtime --platform linux/amd64 --load -t jetstan-edge:${{ steps.version.outputs.version }} .
+
+      - name: Smoke test the built image
+        run: python docker/smoke_test.py jetstan-edge:${{ steps.version.outputs.version }}
+
+      - name: Set up QEMU (for linux/arm64 cross-build)
+        if: github.event_name != 'pull_request'
+        uses: docker/setup-qemu-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # linux/arm64 only, matching the Raspberry Pi target this phase is
+      # building for - not `latest` (see software/README.md: a version
+      # tag is the only deployment identifier this project uses).
+      - name: Build and push linux/arm64 image to GHCR
+        if: github.event_name != 'pull_request'
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: software
+          target: runtime
+          platforms: linux/arm64
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/jetstan-edge:${{ steps.version.outputs.version }}
+
+      - name: Record image digest
+        if: github.event_name != 'pull_request'
+        run: |
+          {
+            echo "### jetstan-edge:${{ steps.version.outputs.version }}"
+            echo "Image: ghcr.io/${{ github.repository_owner }}/jetstan-edge:${{ steps.version.outputs.version }}"
+            echo "Digest: ${{ steps.push.outputs.digest }}"
+          } >> "$GITHUB_STEP_SUMMARY"
