@@ -1,0 +1,10 @@
+{
+  "test_samples": 33,
+  "rmse": 0.0210354533046484,
+  "rmse_percent": 2.1035454273223877,
+  "mae": 0.018433578312397003,
+  "mae_percent": 1.843357801437378,
+  "best_training_mse": 0.00017890635353978723,
+  "best_epoch": 57,
+  "epochs_completed": 72
+}

@@ -1,0 +1,555 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Jetstan EV Dashboard</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #0a0b0c;
+    --bg-edge: #000000;
+    --card: #1a1c1e;
+    --card-border: rgba(255, 255, 255, 0.05);
+    --card-highlight: rgba(255, 255, 255, 0.04);
+    --text: #f4f5f6;
+    --muted: #888e94;
+    --accent: #22c55e;
+    --accent-strong: #34d777;
+    --accent-soft: rgba(34, 197, 94, 0.16);
+    --track: #2b2e31;
+    --tick-minor: #34383c;
+    --tick-major: #6a7177;
+    --danger: #f0554a;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+  }
+  body {
+    background: radial-gradient(120% 140% at 50% 0%, #131517 0%, var(--bg) 45%, var(--bg-edge) 100%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+  }
+  .cluster {
+    width: 100%;
+    max-width: 720px;
+    padding: 14px 20px 24px;
+  }
+
+  /* --- top status bar --- */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+    color: var(--text);
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--card-border);
+  }
+  .topbar .left, .topbar .right { display: flex; align-items: center; gap: 10px; }
+  .ready { color: var(--accent); font-weight: 700; letter-spacing: 0.05em; }
+  .icon { width: 18px; height: 18px; stroke: var(--text); fill: none; stroke-width: 1.6; }
+  .battery-mini { display: flex; align-items: center; gap: 4px; font-size: 13px; font-weight: 600; }
+
+  /* --- main 3-column layout --- */
+  .main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 1fr 1.3fr 1fr;
+    gap: 16px;
+    align-items: start;
+    padding-top: 20px;
+  }
+  .col { display: flex; flex-direction: column; gap: 16px; }
+
+  .metric {
+    background: var(--card);
+    border: 1px solid var(--card-border);
+    border-radius: 16px;
+    padding: 14px 16px;
+    box-shadow: inset 0 1px 0 var(--card-highlight), 0 6px 16px rgba(0, 0, 0, 0.35);
+  }
+  .metric .label {
+    color: var(--muted);
+    font-size: 11px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+  }
+  .metric .value {
+    font-size: 26px;
+    font-weight: 800;
+    margin-top: 4px;
+  }
+  .metric .value .unit {
+    font-size: 13px;
+    color: var(--muted);
+    font-weight: 500;
+    margin-left: 3px;
+  }
+  .bar {
+    height: 5px;
+    border-radius: 3px;
+    background: var(--track);
+    margin-top: 10px;
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    background: var(--accent);
+    transition: width 0.6s ease;
+  }
+
+  /* --- center speed gauge --- */
+  .center {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+  .mode {
+    color: var(--accent);
+    background: var(--accent-soft);
+    padding: 3px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+  }
+  .gauge {
+    position: relative;
+    width: 200px;
+    height: 200px;
+  }
+  .gauge svg { transform: rotate(-90deg); }
+  .gauge .track { stroke: var(--track); }
+  .gauge .fill { stroke: var(--accent); transition: stroke-dashoffset 0.6s ease; }
+  .gauge .readout {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+  .gauge .speed { font-size: 48px; font-weight: 800; line-height: 1; }
+  .gauge .speed-unit { color: var(--muted); font-size: 13px; margin-top: 2px; font-weight: 600; }
+  .center .range-block { width: 160px; text-align: center; }
+
+  .speed-control { width: 200px; text-align: center; }
+  .speed-control input[type="range"] {
+    width: 100%;
+    accent-color: var(--accent);
+    margin: 10px 0 2px;
+  }
+  .speed-control .slider-value {
+    font-size: 20px;
+    font-weight: 800;
+  }
+  .speed-control .slider-value .unit {
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 500;
+    margin-left: 2px;
+  }
+
+  /* --- bottom nav --- */
+  .navbar {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 34px;
+    padding: 22px 0 6px;
+    margin-top: 6px;
+    border-top: 1px solid var(--card-border);
+  }
+  .navbar .nav-icon {
+    width: 22px; height: 22px; stroke: var(--muted); fill: none; stroke-width: 1.6;
+    margin-top: 22px;
+  }
+  .navbar .nav-active {
+    width: 42px; height: 42px;
+    border-radius: 50%;
+    background: var(--accent);
+    display: flex; align-items: center; justify-content: center;
+    color: #ffffff;
+    font-weight: 800;
+    font-size: 13px;
+    margin-top: 22px;
+  }
+
+  .brand { text-align: center; margin-top: 10px; }
+  .brand .name {
+    color: var(--muted);
+    letter-spacing: 0.35em;
+    font-size: 13px;
+    font-weight: 700;
+  }
+
+  .status {
+    text-align: center;
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 10px;
+  }
+  .status.live { color: var(--accent); }
+  .status.stale { color: var(--danger); }
+</style>
+</head>
+<body>
+  <div class="cluster">
+    <div class="topbar">
+      <div class="left">
+        <svg class="icon" viewBox="0 0 24 24"><path d="M12 21s-7-7.2-7-12a7 7 0 1 1 14 0c0 4.8-7 12-7 12Z"/><circle cx="12" cy="9" r="2.4"/></svg>
+        <span id="clock">--:--</span>
+      </div>
+      <div class="ready">READY</div>
+      <div class="right">
+        <svg class="icon" viewBox="0 0 24 24"><path d="m7 8 10 8-5 4V4l5 4L7 16"/></svg>
+        <svg class="icon" viewBox="0 0 24 24"><path d="M4 16v4M9 12v8M14 8v12M19 4v16"/></svg>
+        <div class="battery-mini">
+          <svg class="icon" viewBox="0 0 24 24"><rect x="2" y="7" width="18" height="10" rx="2"/><path d="M22 10v4"/></svg>
+          <span id="mini-battery">--%</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="main">
+      <div class="col">
+        <div class="metric">
+          <div class="label">
+            <svg class="icon" viewBox="0 0 24 24" style="width:13px;height:13px"><rect x="2" y="7" width="18" height="10" rx="2"/><path d="M22 10v4"/></svg>
+            Battery
+          </div>
+          <div class="value"><span id="soc">--</span><span class="unit">%</span></div>
+          <div class="bar"><div class="bar-fill" id="soc-bar" style="width:0%"></div></div>
+        </div>
+        <div class="metric">
+          <div class="label">Battery Health</div>
+          <div class="value"><span id="soh">--</span><span class="unit">%</span></div>
+          <div class="bar"><div class="bar-fill" id="soh-bar" style="width:0%"></div></div>
+        </div>
+        <div class="metric">
+          <div class="label">Temp</div>
+          <div class="value"><span id="pack-temp">--</span><span class="unit">&deg;C</span></div>
+        </div>
+        <div class="metric">
+          <div class="label">Voltage</div>
+          <div class="value"><span id="pack-voltage">--</span><span class="unit">V</span></div>
+        </div>
+      </div>
+
+      <div class="col center">
+        <div class="mode" id="mode">--</div>
+        <div class="gauge">
+          <svg id="gauge-svg" width="200" height="200" viewBox="0 0 200 200">
+            <g id="ticks"></g>
+            <circle class="track" cx="100" cy="100" r="82" fill="none" stroke-width="10"/>
+            <circle class="fill" id="speed-ring" cx="100" cy="100" r="82" fill="none" stroke-width="10"
+                    stroke-linecap="round" stroke-dasharray="515.2" stroke-dashoffset="515.2"/>
+          </svg>
+          <div class="readout">
+            <div class="speed" id="speed">--</div>
+            <div class="speed-unit">km/h</div>
+          </div>
+        </div>
+        <div class="range-block metric">
+          <div class="label" style="justify-content:center">Range</div>
+          <div class="value"><span id="range">--</span><span class="unit">km</span></div>
+          <div class="bar"><div class="bar-fill" id="range-bar" style="width:0%"></div></div>
+        </div>
+        <div class="speed-control metric">
+          <div class="label" style="justify-content:center">Motor Speed</div>
+          <input type="range" id="motor-speed-slider" min="0" max="95" value="20">
+          <div class="slider-value"><span id="motor-speed-value">20</span><span class="unit">%</span></div>
+          <div class="status" id="motor-speed-status" style="margin-top:4px"></div>
+        </div>
+      </div>
+
+      <div class="col" style="align-items:stretch;text-align:right">
+        <div class="metric">
+          <div class="label" style="justify-content:flex-end">Next Charge After</div>
+          <div class="value"><span id="next-charge">--</span><span class="unit">km</span></div>
+          <div class="bar"><div class="bar-fill" id="next-charge-bar" style="width:0%"></div></div>
+        </div>
+        <div class="metric">
+          <div class="label" style="justify-content:flex-end">RUL</div>
+          <div class="value"><span id="rul">--</span><span class="unit">Months</span></div>
+        </div>
+        <div class="metric">
+          <div class="label" style="justify-content:flex-end">ODO</div>
+          <div class="value"><span id="odo">--</span><span class="unit">km</span></div>
+        </div>
+        <div class="metric" title="From software/soc/ - the trained ONNX model, not the Coulomb-counting Battery figure above">
+          <div class="label" style="justify-content:flex-end">SOC</div>
+          <div class="value"><span id="ai-soc">--</span><span class="unit">%</span></div>
+          <div class="status" id="ai-soc-status" style="text-align:right;margin-top:2px"></div>
+        </div>
+        <div class="metric" title="From software/soh/ - the CNN+LSTM cycle model, not the placeholder Battery Health figure above. Only present when running via tests/run_local_dashboard.py.">
+          <div class="label" style="justify-content:flex-end">SOH</div>
+          <div class="value"><span id="ai-soh">--</span><span class="unit">%</span></div>
+          <div class="status" id="ai-soh-status" style="text-align:right;margin-top:2px"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="navbar">
+      <svg class="nav-icon" viewBox="0 0 24 24"><path d="M3 11 12 3l9 8"/><path d="M5 10v10h14V10"/></svg>
+      <svg class="nav-icon" viewBox="0 0 24 24"><path d="M12 21s-7-7.2-7-12a7 7 0 1 1 14 0c0 4.8-7 12-7 12Z"/><circle cx="12" cy="9" r="2.4"/></svg>
+      <div class="nav-active">JF</div>
+      <svg class="nav-icon" viewBox="0 0 24 24"><path d="M4 20V10M12 20V4M20 20v-7"/></svg>
+      <svg class="nav-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
+    </div>
+
+    <div class="brand"><div class="name">JETSTAN</div></div>
+    <div class="status" id="status">connecting...</div>
+  </div>
+
+<script>
+  const POLL_INTERVAL_MS = 1000;
+  const STALE_AFTER_MS = 5000;
+  const MAX_SPEED_KPH = 120;
+  const GAUGE_CIRCUMFERENCE = 515.2; // 2 * pi * r(82)
+  let lastUpdate = 0;
+
+  function setText(id, value) {
+    document.getElementById(id).textContent = value;
+  }
+
+  function updateClock() {
+    const now = new Date();
+    setText("clock", now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+  }
+
+  function buildGaugeTicks() {
+    const group = document.getElementById("ticks");
+    const cx = 100, cy = 100;
+    const outerR = 92, minorInnerR = 84, majorInnerR = 78;
+    const tickCount = 48;
+
+    for (let i = 0; i < tickCount; i++) {
+      const angle = (i / tickCount) * 2 * Math.PI;
+      const isMajor = i % 6 === 0;
+      const innerR = isMajor ? majorInnerR : minorInnerR;
+      const x1 = cx + innerR * Math.cos(angle);
+      const y1 = cy + innerR * Math.sin(angle);
+      const x2 = cx + outerR * Math.cos(angle);
+      const y2 = cy + outerR * Math.sin(angle);
+
+      const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+      line.setAttribute("x1", x1.toFixed(2));
+      line.setAttribute("y1", y1.toFixed(2));
+      line.setAttribute("x2", x2.toFixed(2));
+      line.setAttribute("y2", y2.toFixed(2));
+      line.setAttribute("stroke", isMajor ? "#6a7177" : "#34383c");
+      line.setAttribute("stroke-width", isMajor ? "2.4" : "1.4");
+      line.setAttribute("stroke-linecap", "round");
+      group.appendChild(line);
+    }
+  }
+
+  // Each field group updates independently: one missing/unexpected field
+  // (e.g. a server mid-restart on a slightly older version) must not stop
+  // every other field - including the gauge - from updating too.
+  function safeUpdate(fn) {
+    try {
+      fn();
+    } catch (err) {
+      // ignored - that one field's data wasn't usable this tick
+    }
+  }
+
+  async function poll() {
+    try {
+      const response = await fetch("/telemetry");
+      const data = await response.json();
+      if (Object.keys(data).length === 0) return;
+
+      safeUpdate(() => {
+        setText("soc", data.soc_percent.toFixed(0));
+        setText("mini-battery", data.soc_percent.toFixed(0) + "%");
+        document.getElementById("soc-bar").style.width = data.soc_percent + "%";
+      });
+      safeUpdate(() => {
+        setText("soh", data.soh_percent.toFixed(0));
+        document.getElementById("soh-bar").style.width = data.soh_percent + "%";
+      });
+      safeUpdate(() => setText("pack-temp", data.pack_temp_c.toFixed(0)));
+      safeUpdate(() => setText("pack-voltage", data.pack_voltage_v.toFixed(1)));
+      safeUpdate(() => {
+        setText("speed", data.speed_kph.toFixed(0));
+        const speedFraction = Math.min(1, data.speed_kph / MAX_SPEED_KPH);
+        document.getElementById("speed-ring").style.strokeDashoffset =
+          GAUGE_CIRCUMFERENCE * (1 - speedFraction);
+      });
+      safeUpdate(() => {
+        const rangePct = Math.min(100, (data.range_km / 120) * 100);
+        setText("range", data.range_km.toFixed(0));
+        setText("next-charge", data.range_km.toFixed(0));
+        document.getElementById("range-bar").style.width = rangePct + "%";
+        document.getElementById("next-charge-bar").style.width = rangePct + "%";
+      });
+      safeUpdate(() => setText("rul", Math.round(data.rul_months)));
+      safeUpdate(() => setText("odo", data.odometer_km.toFixed(0)));
+      safeUpdate(() => setText("mode", data.drive_mode));
+
+      lastUpdate = Date.now();
+      const status = document.getElementById("status");
+      status.textContent = "live";
+      status.className = "status live";
+    } catch (err) {
+      const status = document.getElementById("status");
+      status.textContent = "connection error";
+      status.className = "status stale";
+    }
+  }
+
+  setInterval(() => {
+    if (Date.now() - lastUpdate > STALE_AFTER_MS && lastUpdate !== 0) {
+      const status = document.getElementById("status");
+      status.textContent = "stale";
+      status.className = "status stale";
+    }
+  }, POLL_INTERVAL_MS);
+
+  // AI SOC: same-origin now that software/soc/'s router is mounted into
+  // this app (see software/test/server.py) - a separate, independently
+  // updating tile, not merged into the poll() above, since it comes from
+  // a genuinely different backend call (/soc, not /telemetry).
+  async function pollAiSoc() {
+    const statusEl = document.getElementById("ai-soc-status");
+    try {
+      const response = await fetch("/soc");
+      const data = await response.json();
+      if (!data || Object.keys(data).length === 0) {
+        setText("ai-soc-status", "awaiting data");
+        return;
+      }
+      safeUpdate(() => setText("ai-soc", data.soc.toFixed(1)));
+      safeUpdate(() => setText("ai-soc-status", data.latency_ms.toFixed(1) + "ms"));
+    } catch (err) {
+      setText("ai-soc-status", "unreachable");
+    }
+  }
+
+  // AI SOH: same shape as pollAiSoc() above, but /soh only exists when
+  // this dashboard was started via tests/run_local_dashboard.py (see
+  // that file's docstring) - a plain `uvicorn software.test.server:app`
+  // run has no /soh route at all, which is exactly why this reports
+  // "unreachable" rather than erroring: a 404 is handled the same as any
+  // other fetch failure below, not a special case.
+  async function pollAiSoh() {
+    try {
+      const response = await fetch("/soh");
+      const data = await response.json();
+      if (!data || Object.keys(data).length === 0) {
+        setText("ai-soh-status", "awaiting data");
+        return;
+      }
+      safeUpdate(() => setText("ai-soh", data.soh.toFixed(1)));
+      safeUpdate(() => {
+        const note = data.is_calibrated ? data.latency_ms.toFixed(1) + "ms" : "uncalibrated";
+        setText("ai-soh-status", note);
+      });
+    } catch (err) {
+      setText("ai-soh-status", "unreachable");
+    }
+  }
+
+  // Motor speed slider: local input events update the number instantly;
+  // only "change" (drag released / arrow-key committed) POSTs immediately.
+  // The backend now drives the same bounded ARM->TEST->SAFE sequence
+  // jetstan-ev test-motor uses (see software/test/server.py) - firmware
+  // always auto-stops each request on its own within a few seconds, so
+  // RENEWAL_INTERVAL_MS re-sends the slider's current value periodically
+  // while held, well before that window closes, to make "holding" the
+  // slider feel continuous without ever asking firmware for anything
+  // open-ended.
+  async function initMotorSpeed() {
+    const slider = document.getElementById("motor-speed-slider");
+    const valueLabel = document.getElementById("motor-speed-value");
+    const statusLabel = document.getElementById("motor-speed-status");
+    const RENEWAL_INTERVAL_MS = 3000;
+    let statusResetTimer = null;
+    let renewalTimer = null;
+
+    try {
+      const response = await fetch("/motor/speed");
+      const data = await response.json();
+      if (data.speed_percent !== null && data.speed_percent !== undefined) {
+        slider.value = data.speed_percent;
+        valueLabel.textContent = data.speed_percent;
+      }
+    } catch (err) {
+      // no prior command yet (or server unreachable) - keep the default
+    }
+
+    function showMotorStatus(text, isError) {
+      statusLabel.textContent = text;
+      statusLabel.className = isError ? "status stale" : "status live";
+      clearTimeout(statusResetTimer);
+      statusResetTimer = setTimeout(() => {
+        statusLabel.textContent = "";
+      }, 4000);
+    }
+
+    async function sendCurrentSpeed() {
+      const speedPercent = Number(slider.value);
+      try {
+        const response = await fetch("/motor/speed", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ speed_percent: speedPercent }),
+        });
+        if (!response.ok) {
+          const body = await response.json().catch(() => ({}));
+          showMotorStatus(body.detail || `command failed (${response.status})`, true);
+          return;
+        }
+        showMotorStatus(speedPercent === 0 ? "stopped" : "running", false);
+      } catch (err) {
+        showMotorStatus("connection error", true);
+      }
+    }
+
+    function syncRenewal() {
+      clearInterval(renewalTimer);
+      renewalTimer = Number(slider.value) > 0 ? setInterval(sendCurrentSpeed, RENEWAL_INTERVAL_MS) : null;
+    }
+
+    slider.addEventListener("input", () => {
+      valueLabel.textContent = slider.value;
+    });
+
+    slider.addEventListener("change", async () => {
+      await sendCurrentSpeed();
+      syncRenewal();
+    });
+
+    window.addEventListener("beforeunload", () => {
+      clearInterval(renewalTimer);
+    });
+  }
+
+  buildGaugeTicks();
+  updateClock();
+  setInterval(updateClock, 1000);
+  poll();
+  setInterval(poll, POLL_INTERVAL_MS);
+  initMotorSpeed();
+  pollAiSoc();
+  setInterval(pollAiSoc, POLL_INTERVAL_MS);
+  pollAiSoh();
+  setInterval(pollAiSoh, POLL_INTERVAL_MS);
+</script>
+</body>
+</html>

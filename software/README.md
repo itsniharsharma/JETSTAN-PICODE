@@ -55,7 +55,8 @@ the first place.
 
 ```bash
 cd software
-pip install -e ".[dev]"
+pip install -e ".[dev,soh]"
+pip install -e ./testbench
 pytest
 ```
 
@@ -63,6 +64,23 @@ pytest
 are opt-in via environment variable (see `.env.example`), so running
 the test suite or importing this package never requires real hardware
 to be attached.
+
+`[soh]` (tensorflow-cpu/scikit-learn/scipy) is needed for the full suite
+to pass — `tests/test_soh_scaler.py` unpickles the real, shipped
+`feature_scaler.pkl`, and `pickle.load()` needs `sklearn` importable to
+reconstruct it regardless of which attributes get read afterward. It is
+never a production dependency — see `[project.optional-dependencies]`
+in `pyproject.toml`.
+
+`testbench/` is a separate, small, pip-installable package
+(`testbench/pyproject.toml`, distribution name `jetstan-testbench`) —
+the software-in-the-loop harness `tests/hardware_sim/` and
+`tests/system/` drive against the real serial-telemetry code path. It
+is deliberately **not** a subpackage of `software`: it depends on
+`jetstan_ev_software` (to exercise its real code), never the other way
+around, and it is never installed into the production runtime image.
+See `testbench/testbench/__init__.py`'s own docstring for the full
+reasoning.
 
 ## Docker (Phase 1)
 
@@ -117,10 +135,11 @@ a systemd-launched process reading `/etc/jetstan/agent.env`.
 
 ### Run the test suite against the image
 
-The Dockerfile's `test` stage installs this package's own `[dev]` extra
-(from `pyproject.toml`, never duplicated in the Dockerfile) and runs the
-existing `pytest` suite as part of the build itself — a failing test
-fails the build:
+The Dockerfile's `test` stage installs this package's own `[dev,soh]`
+extras (from `pyproject.toml`, never duplicated in the Dockerfile),
+installs the separate `testbench` package (`testbench/pyproject.toml` —
+see "Local development" above), and runs the existing `pytest` suite as
+part of the build itself — a failing test fails the build:
 
 ```bash
 docker build --target test -t jetstan-edge:test-gate .

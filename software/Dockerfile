@@ -48,29 +48,75 @@ WORKDIR /build
 
 RUN pip install --no-cache-dir --upgrade build
 
-# Only what `python -m build --wheel` actually needs: pyproject.toml
-# declares `readme = "README.md"`, so that must come along too, plus the
-# package source itself. Test files, dist/build artifacts, and dev-only
-# files are excluded from the build context entirely via .dockerignore.
-COPY pyproject.toml README.md ./
-COPY software ./software
+# pyproject.toml/README.md/software are all `python -m build --wheel`
+# actually needs; docker-runtime-requirements.txt is NOT (it plays no
+# part in building the wheel) but must still land in /build so the
+# `test` stage's pytest run below can find it -
+# test_docker_runtime_requirements.py (software/tests/) reads it
+# relative to this same directory, exactly like the existing
+# pyproject.toml-drift test already does for PYSERIAL_REQUIREMENT. Test
+# files, dist/build artifacts, and dev-only files are excluded from the
+# build context entirely via .dockerignore.
+COPY pyproject.toml README.md docker-runtime-requirements.txt ./
+COPY src ./src
 
 RUN python -m build --wheel
 
 # -----------------------------------------------------------------------
-# Stage 2: test - installs the just-built wheel's own [dev] extra (read
-# from pyproject.toml, never duplicated here) and runs the existing test
-# suite against it. Never shipped - only built to gate the runtime image:
+# Stage 2: test - installs the just-built wheel's own [dev,soh] extras
+# (read from pyproject.toml, never duplicated here), installs the
+# separate testbench package (see below), and runs the existing test
+# suite against both. Never shipped - only built to gate the runtime
+# image:
 #   docker build --target test .
 # A failing test fails this RUN instruction, which fails the whole build.
 # ARDUINO_ENABLED is left unset (defaults to false, see
 # software/README.md: "running the test suite ... never requires real
 # hardware to be attached").
+#
+# [soh] (tensorflow-cpu/scikit-learn/scipy) is installed here alongside
+# [dev] - NOT because the runtime needs it (it deliberately never will,
+# see stage 3 below), but because tests/test_soh_scaler.py's
+# test_the_currently_shipped_scaler_pkl_loads_and_calibrates unpickles
+# the real, shipped feature_scaler.pkl (a fitted
+# sklearn.preprocessing.StandardScaler): pickle.load() must import
+# `sklearn` to reconstruct that class regardless of which of its
+# attributes application code goes on to read afterward, so this one
+# regression test cannot pass without scikit-learn actually being
+# importable. This is the SAME extras mechanism pyproject.toml already
+# defines for exactly this purpose (see its own [soh] comment: "makes
+# `pip install -e '.[soh]'` a one-shot local dev setup") - the CI test
+# gate is just another consumer of it, not a new dependency path.
+#
+# Installed first, before COPY tests/testbench below: this is the
+# expensive, rarely-changing layer (tensorflow-cpu alone is ~270MB) -
+# ordering it ahead of the test-code COPY steps means an ordinary
+# test-only edit no longer invalidates and re-downloads it on every
+# build.
 # -----------------------------------------------------------------------
 FROM builder AS test
 
+RUN pip install --no-cache-dir ".[dev,soh]"
+
 COPY tests ./tests
-RUN pip install --no-cache-dir ".[dev]"
+
+# testbench is test infrastructure - it drives the REAL
+# software.sensors.serial_telemetry code path against scripted Arduino
+# scenarios for the SIL tests under tests/hardware_sim/ and
+# tests/system/ (see testbench/testbench/__init__.py's own docstring).
+# It is its own small, separately-versioned, pip-installable package
+# (testbench/pyproject.toml, distribution name jetstan-testbench) - not
+# a subpackage of `software` (it must never ship in the production
+# wheel/image - see stage 3 below), and never made importable via a
+# PYTHONPATH/sys.path trick or by relying on `pytest` happening to run
+# from the one directory that contains it (both broke the instant
+# pytest ran from anywhere else). A real `pip install` is what makes
+# `from testbench.run import run_scenario`
+# (tests/hardware_sim/test_serial_scenarios.py, tests/system/test_sil_soc.py)
+# work regardless of working directory.
+COPY testbench ./testbench
+RUN pip install --no-cache-dir ./testbench
+
 RUN python -m pytest -q
 
 # -----------------------------------------------------------------------
@@ -99,7 +145,7 @@ WORKDIR /app
 # pinned version actually changes - never on an application-code-only
 # edit. That matters because the wheel built by the `builder` stage above
 # embeds the actual application source, so its own bytes (and therefore
-# the COPY below) change on EVERY build that touches software/software/,
+# the COPY below) change on EVERY build that touches src/software/,
 # even ones that touch zero dependencies. Installing dependencies here,
 # from a file that does not change alongside the wheel, is what lets
 # Docker cache this layer - the ~1500s numpy/onnxruntime/fastapi/uvicorn
@@ -132,9 +178,10 @@ EXPOSE 8000
 
 # software.test.server:app is the ONE standalone, runnable application
 # this package provides today - not an invented module. It is the exact
-# command software/software/test/jetstan-dashboard.service already runs
-# in production via systemd+uvicorn (mounts software.soc.api's router,
-# serves software/frontend/index.html, loads the packaged ONNX model at
+# command software.test's own jetstan-dashboard.service (packaged data,
+# see pyproject.toml's [tool.setuptools.package-data]) already runs in
+# production via systemd+uvicorn (mounts software.soc.api's router,
+# serves software.frontend's index.html, loads the packaged ONNX model at
 # startup). software.cli:main (the `jetstan-ev` console script) is a
 # one-shot diagnostic CLI (`test-motor`), not a daemon, and is not what
 # this image runs. See software/README.md for the full reasoning.

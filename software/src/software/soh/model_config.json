@@ -1,0 +1,58 @@
+{
+  "model_name": "OptiCNN_SLSTM",
+  "dataset": "NASA Battery Dataset",
+  "battery": "B0005",
+  "n_features": 9,
+  "feature_names": [
+    "QC",
+    "QD",
+    "IR",
+    "Tmax",
+    "Tmin",
+    "Tavg",
+    "chargetime",
+    "cycle_number",
+    "Time"
+  ],
+  "charge_input_shape": [
+    1,
+    3,
+    582,
+    9
+  ],
+  "discharge_input_shape": [
+    1,
+    3,
+    179,
+    9
+  ],
+  "charge_cnn": {
+    "filters": 32,
+    "kernel_size": 83
+  },
+  "discharge_cnn": {
+    "filters": 32,
+    "kernel_size": 21
+  },
+  "charge_lstm_units": [
+    100,
+    80,
+    60
+  ],
+  "discharge_lstm_units": [
+    100,
+    80,
+    60
+  ],
+  "total_parameters": 319997,
+  "training_samples": 132,
+  "testing_samples": 33,
+  "best_epoch": 57,
+  "best_training_mse": 0.00017890635353978723,
+  "test_rmse": 0.0210354533046484,
+  "test_rmse_percent": 2.1035454273223877,
+  "test_mae": 0.018433578312397003,
+  "test_mae_percent": 1.843357801437378,
+  "tensorflow_version": "2.20.0",
+  "keras_version": "3.13.2"
+}

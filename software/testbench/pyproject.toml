@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jetstan-testbench"
+version = "0.1.0"
+description = "Deterministic software-in-the-loop test harness for jetstan_ev_software. Drives the real software.sensors.serial_telemetry code path against scripted Arduino scenarios (software.infrastructure.hardware.serial_port.SimulatedSerialPort) instead of a live USB connection. Test infrastructure only - never installed into the production runtime image, never published to PyPI/GHCR."
+requires-python = ">=3.11"
+dependencies = [
+    "jetstan_ev_software",
+]
+
+[tool.setuptools.packages.find]
+include = ["testbench*"]

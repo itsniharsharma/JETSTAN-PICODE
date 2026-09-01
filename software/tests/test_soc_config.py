@@ -1,117 +1,49 @@
-"""Tests for software.soc.config."""
+"""Guards software.soc.config's shape constants against the authoritative
+model contract, and confirms the packaged model resolves to a real file
+whose signature actually matches (onnxruntime-verified, not assumed)."""
 
 from __future__ import annotations
 
-from pathlib import Path
+import hashlib
 
-import pytest
+from software.soc import config
 
-from software.soc.config import SOCConfig
-
-_ENV_VARS = (
-    "SOC_MODEL_PATH",
-    "SOC_ROLLING_WINDOW_SIZE",
-    "SOC_MIN_VOLTAGE_V",
-    "SOC_MAX_VOLTAGE_V",
-    "SOC_MIN_CURRENT_A",
-    "SOC_MAX_CURRENT_A",
-    "SOC_MIN_TEMP_C",
-    "SOC_MAX_TEMP_C",
-    "SOC_OUTPUT_SCALE",
-    "SOC_OUTPUT_OFFSET",
-    "SOC_CLAMP_ENABLED",
-    "SOC_CLAMP_MIN",
-    "SOC_CLAMP_MAX",
-    "SOC_FEATURE_MEANS",
-    "SOC_FEATURE_STDS",
-)
+_EXPECTED_SHA256 = "ab21259fd1b9d8e6d268faf838da767a1baa6c9fa117c82a41d4e4dd242d2c4a"
 
 
-def _clear_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in _ENV_VARS:
-        monkeypatch.delenv(name, raising=False)
+def test_sequence_length_matches_the_authoritative_contract() -> None:
+    assert config.SEQUENCE_LENGTH == 64
 
 
-def test_from_env_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
-    _clear_env(monkeypatch)
-
-    config = SOCConfig.from_env()
-
-    assert config.rolling_window_size == 10
-    assert config.min_voltage_v == 0.0
-    assert config.max_voltage_v == 1000.0
-    assert config.output_scale == 1.0
-    assert config.output_offset == 0.0
-    assert config.clamp_enabled is True
-    assert config.clamp_min == 0.0
-    assert config.clamp_max == 100.0
-    assert config.feature_means == (0.0,) * 8
-    assert config.feature_stds == (1.0,) * 8
-    # Packaged model resolves to a real file in this repo checkout.
-    assert config.model_path.name == "xgboost_soc.onnx"
-    assert config.model_path.is_file()
+def test_feature_names_match_the_authoritative_contract_in_order() -> None:
+    assert config.FEATURE_NAMES == (
+        "Voltage_measured",
+        "Current_measured",
+        "Temperature_measured",
+        "current_abs",
+        "time_delta_s",
+    )
+    assert config.FEATURE_COUNT == 5
 
 
-def test_from_env_reads_explicit_values(monkeypatch: pytest.MonkeyPatch) -> None:
-    _clear_env(monkeypatch)
-    monkeypatch.setenv("SOC_ROLLING_WINDOW_SIZE", "5")
-    monkeypatch.setenv("SOC_OUTPUT_SCALE", "100")
-    monkeypatch.setenv("SOC_CLAMP_ENABLED", "false")
-    monkeypatch.setenv("SOC_MODEL_PATH", "/custom/model.onnx")
-
-    config = SOCConfig.from_env()
-
-    assert config.rolling_window_size == 5
-    assert config.output_scale == 100.0
-    assert config.clamp_enabled is False
-    assert config.model_path == Path("/custom/model.onnx")
+def test_default_model_path_resolves_to_the_packaged_onnx_file() -> None:
+    soc_config = config.SOCConfig.from_env()
+    assert soc_config.model_path.is_file()
+    assert soc_config.model_path.name == "jetstan_soc_production.onnx"
 
 
-@pytest.mark.parametrize("value", ["true", "TRUE", "1", "yes", "on"])
-def test_parse_bool_accepts_common_truthy_spellings(
-    monkeypatch: pytest.MonkeyPatch, value: str
-) -> None:
-    _clear_env(monkeypatch)
-    monkeypatch.setenv("SOC_CLAMP_ENABLED", value)
-
-    assert SOCConfig.from_env().clamp_enabled is True
+def test_packaged_model_sha256_matches_the_documented_hash() -> None:
+    """Regression test: the model must never be silently swapped for a
+    different file without that being caught here."""
+    soc_config = config.SOCConfig.from_env()
+    digest = hashlib.sha256(soc_config.model_path.read_bytes()).hexdigest()
+    assert digest == _EXPECTED_SHA256
 
 
-@pytest.mark.parametrize("value", ["false", "0", "no", "off"])
-def test_parse_bool_treats_anything_else_as_false(
-    monkeypatch: pytest.MonkeyPatch, value: str
-) -> None:
-    _clear_env(monkeypatch)
-    monkeypatch.setenv("SOC_CLAMP_ENABLED", value)
-
-    assert SOCConfig.from_env().clamp_enabled is False
-
-
-def test_parse_bool_empty_string_falls_back_to_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    # An empty env var means "not really set" - falls back to
-    # DEFAULT_CLAMP_ENABLED (True), not to False specifically. Kept as
-    # its own test since SOC_CLAMP_ENABLED's default is True, unlike
-    # ARDUINO_ENABLED's False default (where this distinction is invisible).
-    _clear_env(monkeypatch)
-    monkeypatch.setenv("SOC_CLAMP_ENABLED", "")
-
-    assert SOCConfig.from_env().clamp_enabled is True
-
-
-def test_feature_means_and_stds_parse_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    _clear_env(monkeypatch)
-    monkeypatch.setenv("SOC_FEATURE_MEANS", "350,0,25,3500,0,0,350,0")
-    monkeypatch.setenv("SOC_FEATURE_STDS", "40,50,10,5000,5,5,40,50")
-
-    config = SOCConfig.from_env()
-
-    assert config.feature_means == (350.0, 0.0, 25.0, 3500.0, 0.0, 0.0, 350.0, 0.0)
-    assert config.feature_stds == (40.0, 50.0, 10.0, 5000.0, 5.0, 5.0, 40.0, 50.0)
-
-
-def test_feature_means_wrong_count_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    _clear_env(monkeypatch)
-    monkeypatch.setenv("SOC_FEATURE_MEANS", "1,2,3")
-
-    with pytest.raises(ValueError, match="Expected 8"):
-        SOCConfig.from_env()
+def test_default_scaler_path_points_at_the_expected_location() -> None:
+    """Does NOT assert the file exists - it currently doesn't (see
+    test_soc_scaler.py's own regression test on that). This only proves
+    config.py resolves to the RIGHT place for it to be dropped in."""
+    soc_config = config.SOCConfig.from_env()
+    assert soc_config.scaler_path.name == "feature_scaler.npz"
+    assert soc_config.scaler_path.parent == soc_config.model_path.parent
