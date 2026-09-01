@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jetstan_ev_software"
-version = "0.1.13"
+version = "0.1.14"
 description = "The vehicle software payload for Jetstan electric vehicles - independently versioned from jetstan-agent (OTA delivery) and jetstan-cli (deploy tool)."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -36,6 +36,19 @@ dependencies = [
 arduino = [
     "pyserial==3.5",
 ]
+# Not in `dependencies` (like `arduino` above): tensorflow-cpu is a large,
+# heavy framework only software.soh actually needs, and only for local
+# testing/dev today (see software/soh/model.py's own docstring) - a
+# device that never runs SOH inference should never be forced to carry
+# it. software.soh.model self-heals a missing install via pip anyway
+# (mirroring software.soc.model's numpy/onnxruntime self-heal), so this
+# extra exists mainly to make `pip install -e ".[soh]"` a one-shot local
+# dev setup instead of relying on that self-heal path every time.
+soh = [
+    "tensorflow-cpu==2.21.0",
+    "scikit-learn==1.9.0",
+    "scipy==1.18.1",
+]
 dev = [
     "pytest>=8.0.0",
     "pytest-mock>=3.14.0",
@@ -46,6 +59,7 @@ dev = [
 jetstan-ev = "software.cli:main"
 
 [tool.setuptools.packages.find]
+where = ["src"]
 include = ["software*"]
 
 [tool.setuptools.package-data]
@@ -54,8 +68,17 @@ include = ["software*"]
     "sample_firmware/README.md",
     "sample_firmware/motor_test/*.ino",
 ]
-"software.soc" = ["*.onnx", "*.html"]
+"software.soc" = ["*.onnx", "*.npz"]
 "software.test" = ["*.service", "README.md"]
+"software.soh" = [
+    "feature_scaler.pkl",
+    "model_config.json",
+    "metrics.json",
+    "*.weights.h5",
+    "deployment_manifest.json",
+    "jetstan_soh_contract.json",
+    "JETSTAN_SOH_INTEGRATION.md",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
