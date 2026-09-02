@@ -49,6 +49,7 @@ _ENV_MQTT_PASSWORD = "MQTT_PASSWORD"
 _ENV_MQTT_TOPIC = "MQTT_TOPIC"
 _ENV_GHCR_REGISTRY = "GHCR_REGISTRY"
 _ENV_GHCR_IMAGE = "GHCR_IMAGE"
+_ENV_GHCR_USERNAME = "GHCR_USERNAME"
 _ENV_GHCR_TOKEN = "GHCR_TOKEN"
 
 
@@ -183,37 +184,50 @@ class MQTTConfig:
 @dataclass(frozen=True)
 class GHCRConfig:
     """Settings for the private GHCR package Docker/GHCR releases
-    resolve against (Phase 2A: validation only - see
-    ``deployment_engine/adapters/ghcr_release_validator.py``; nothing
-    wires this into a live deployment yet - see ``api/deploy.py``'s own
-    501 for ``artifact_type="docker"``).
+    resolve against - see ``deployment_engine/adapters/ghcr_release_validator.py``,
+    wired into a live deployment via ``api/deploy.py``'s ``POST /deploy``
+    with ``artifact_type="docker"``.
 
     Deliberately not read anywhere by default (unlike ``PostgresConfig``,
     computed once at app startup): same reasoning as ``MQTTConfig``
-    above - this is needed only by one not-yet-enabled feature, so a
-    missing/misconfigured value must never stop the rest of the service
-    from starting.
+    above - this is needed only by one feature, so a missing/misconfigured
+    value must never stop the rest of the service from starting.
 
-    ``registry``/``image`` are non-secret (they're literally embedded in
-    every image reference this feature would ever construct or log);
-    ``token`` is a GitHub Personal Access Token (``read:packages`` scope)
-    and has no default - the same "secrets never default, never get
-    committed" convention as ``PostgresConfig``/``MQTTConfig``.
+    ``registry``/``image``/``username`` are non-secret (they're literally
+    embedded in every image reference this feature would ever construct
+    or log, or - for ``username`` - already the convention
+    ``jetstan_agent/config.py``'s own ``DockerConfig`` follows on the
+    device side); ``token`` is a GitHub Personal Access Token
+    (``read:packages`` scope) and has no default - the same "secrets
+    never default, never get committed" convention as
+    ``PostgresConfig``/``MQTTConfig``.
+
+    ``username`` is required (not just ``token``) because GHCR's actual
+    registry API never accepts a raw PAT as a Bearer credential for a
+    private package - it must be exchanged for a short-lived registry
+    access token via HTTP Basic Auth (``username:token``) against the
+    realm GHCR's own ``401`` challenge names, the same credential pair
+    ``docker login ghcr.io -u <username> -p <token>`` sends (see
+    ``ghcr_release_validator.py``'s own module docstring for the full
+    exchange).
     """
 
     registry: str
     image: str
+    username: str
     token: str
 
     @classmethod
     def from_env(cls) -> "GHCRConfig":
         image = os.environ.get(_ENV_GHCR_IMAGE)
+        username = os.environ.get(_ENV_GHCR_USERNAME)
         token = os.environ.get(_ENV_GHCR_TOKEN)
 
         missing = [
             name
             for name, value in (
                 (_ENV_GHCR_IMAGE, image),
+                (_ENV_GHCR_USERNAME, username),
                 (_ENV_GHCR_TOKEN, token),
             )
             if not value
@@ -226,5 +240,6 @@ class GHCRConfig:
         return cls(
             registry=os.environ.get(_ENV_GHCR_REGISTRY, DEFAULT_GHCR_REGISTRY),
             image=image,
+            username=username,
             token=token,
         )

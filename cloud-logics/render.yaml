@@ -50,3 +50,23 @@ services:
         sync: false
       - key: MQTT_TOPIC
         value: jetstan/demo/update
+      # Only required for POST /deploy with artifact_type="docker" (see
+      # deployment_engine/adapters/ghcr_release_validator.py) - omit if
+      # only the pypi artifact path is used. GHCR_IMAGE is the owner/repo
+      # path with NO "ghcr.io/" prefix and no tag (e.g.
+      # "itsniharsharma/jetstan-edge" - the registry host is
+      # GHCR_REGISTRY, added separately by the code). GHCR_USERNAME +
+      # GHCR_TOKEN are the same credential pair `docker login ghcr.io -u
+      # <username> -p <token>` would use - GHCR_TOKEN must be a classic
+      # PAT (not fine-grained) with read:packages scope; the validator
+      # exchanges them for a short-lived registry access token via the
+      # real Bearer-token flow, it never sends the PAT itself as a
+      # Bearer credential (see that adapter's own module docstring).
+      - key: GHCR_REGISTRY
+        value: ghcr.io
+      - key: GHCR_IMAGE
+        sync: false
+      - key: GHCR_USERNAME
+        sync: false
+      - key: GHCR_TOKEN
+        sync: false

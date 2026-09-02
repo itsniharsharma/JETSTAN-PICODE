@@ -248,6 +248,7 @@ def test_deploy_omits_artifact_type_defaults_to_pypi_and_behaves_as_before(clien
 
 def _set_ghcr_env(monkeypatch) -> None:
     monkeypatch.setenv("GHCR_IMAGE", "itsniharsharma/jetstan-edge")
+    monkeypatch.setenv("GHCR_USERNAME", "itsniharsharma")
     monkeypatch.setenv("GHCR_TOKEN", "ghp_fakeTestTokenNeverRealDoNotFlag")  # noqa: S105
 
 
@@ -350,6 +351,7 @@ def test_docker_deployment_returns_503_when_ghcr_not_configured(monkeypatch) -> 
     monkeypatch.setenv("MQTT_USERNAME", "u")
     monkeypatch.setenv("MQTT_PASSWORD", "p")
     monkeypatch.delenv("GHCR_IMAGE", raising=False)
+    monkeypatch.delenv("GHCR_USERNAME", raising=False)
     monkeypatch.delenv("GHCR_TOKEN", raising=False)
     from cloud_logics.main import app
 

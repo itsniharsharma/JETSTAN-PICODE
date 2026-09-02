@@ -119,6 +119,7 @@ def _build_engine(
         release_validator: ReleaseValidatorPort = GHCRReleaseValidator(
             registry=ghcr_config.registry,
             image=ghcr_config.image,
+            username=ghcr_config.username,
             token=ghcr_config.token,
         )
     else:
