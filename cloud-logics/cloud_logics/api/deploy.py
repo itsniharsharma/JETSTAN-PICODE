@@ -16,6 +16,8 @@ new resource's location.
 
 from __future__ import annotations
 
+import logging
+import urllib.error
 from datetime import datetime
 from typing import Literal
 
@@ -25,7 +27,12 @@ from pydantic import BaseModel
 
 from cloud_logics.config.settings import ConfigError, GHCRConfig, MQTTConfig
 from cloud_logics.core.dependencies import get_db_pool
-from cloud_logics.deployment_engine.adapters.ghcr_release_validator import GHCRReleaseValidator
+from cloud_logics.deployment_engine.adapters.ghcr_release_validator import (
+    GHCRAuthenticationError,
+    GHCRMalformedResponseError,
+    GHCRRegistryError,
+    GHCRReleaseValidator,
+)
 from cloud_logics.deployment_engine.adapters.mqtt_deployment_publisher import MqttDeploymentPublisher
 from cloud_logics.deployment_engine.adapters.postgres_device_selector import PostgresDeviceSelector
 from cloud_logics.deployment_engine.adapters.pypi_release_validator import PyPIReleaseValidator
@@ -37,6 +44,8 @@ from cloud_logics.deployment_engine.errors import (
 )
 from cloud_logics.deployment_engine.ports import ReleaseValidatorPort
 from cloud_logics.deployment_engine.service import DeploymentEngine
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/deploy", tags=["deploy"])
 
@@ -155,5 +164,29 @@ async def deploy(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except NoMatchingDevicesError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (GHCRAuthenticationError, GHCRRegistryError, GHCRMalformedResponseError) as exc:
+        # GHCRReleaseValidator's own registry call failed - not a
+        # release_version/filters problem, so it gets its own status
+        # code (502: this service acting as a gateway to GHCR, which
+        # itself failed) instead of falling through to the generic
+        # catch-all in core/errors.py, which would report the identical
+        # "An unexpected error occurred." for every distinct failure
+        # (auth rejected, registry unreachable, malformed response) -
+        # making them indistinguishable from the client side. str(exc)
+        # is already token-free by construction (see
+        # ghcr_release_validator.py's own docstring/tests) - only the
+        # registry host, image name, version, and HTTP status code ever
+        # appear in one of these three exceptions' messages.
+        logger.warning("GHCR release validation failed for %s: %s", request.release, exc)
+        raise HTTPException(status_code=502, detail=f"GHCR error: {exc}") from exc
+    except (urllib.error.URLError, TimeoutError) as exc:
+        # Same reasoning, for the PyPI path's own validator: see
+        # pypi_release_validator.py's own docstring - an infrastructure
+        # failure (network/DNS/PyPI-side error, not a definitive 404)
+        # deliberately propagates from there rather than being silently
+        # treated as "release not found". No secret ever reaches this
+        # exception (PyPI requests carry no credentials at all).
+        logger.warning("PyPI release validation failed for %s: %s", request.release, exc)
+        raise HTTPException(status_code=502, detail=f"Could not reach PyPI: {exc}") from exc
 
     return _to_response(result)
