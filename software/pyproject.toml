@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jetstan_ev_software"
-version = "0.1.14"
+version = "0.1.15"
 description = "The vehicle software payload for Jetstan electric vehicles - independently versioned from jetstan-agent (OTA delivery) and jetstan-cli (deploy tool)."
 readme = "README.md"
 requires-python = ">=3.11"
