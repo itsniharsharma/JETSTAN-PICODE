@@ -20,9 +20,15 @@ from software.test.server import app
 def state_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("ARDUINO_STATE_DIR", str(tmp_path))
     monkeypatch.delenv("MOTOR_MAX_RPM", raising=False)
-    monkeypatch.setattr(app.state, "last_motor_request_id", None)
-    monkeypatch.setattr(app.state, "last_motor_speed_percent", None)
-    return tmp_path
+    # Saved and restored by hand, not via monkeypatch.setattr: Starlette's
+    # State keeps attributes in an internal dict behind __getattr__, and
+    # pytest >= 9.2's monkeypatch records such an attribute as "absent" -
+    # so its undo *deletes* it, breaking every later test that reads it.
+    saved = (app.state.last_motor_request_id, app.state.last_motor_speed_percent)
+    app.state.last_motor_request_id = None
+    app.state.last_motor_speed_percent = None
+    yield tmp_path
+    app.state.last_motor_request_id, app.state.last_motor_speed_percent = saved
 
 
 def test_slider_speed_requests_a_continuous_run(state_dir) -> None:
