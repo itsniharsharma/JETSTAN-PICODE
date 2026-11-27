@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 import uuid
 from dataclasses import dataclass
@@ -126,6 +127,33 @@ MAX_RUN_PERCENT = 70
 MODE_TEST = "test"
 MODE_RUN = "run"
 MODE_STOP = "stop"
+
+# Opt-in, per device (/etc/jetstan/agent.env): when set, jetstan-agent's
+# serial link runs the motor continuously at this percent as soon as it
+# connects - i.e. after every deploy, agent restart, or reboot - and
+# restarts it if it drops to SAFE. Unset keeps activation human-invoked.
+_ENV_AUTO_RUN_PERCENT = "MOTOR_AUTO_RUN_PERCENT"
+
+
+def auto_run_percent_from_env() -> Optional[int]:
+    """MOTOR_AUTO_RUN_PERCENT as a validated percent, or ``None`` if it's
+    unset. An invalid or out-of-range value is logged and treated as
+    unset - never clamped into a speed nobody configured."""
+    raw = os.environ.get(_ENV_AUTO_RUN_PERCENT, "").strip()
+    if not raw:
+        return None
+    try:
+        percent = int(raw)
+    except ValueError:
+        logger.error("%s=%r is not a whole number; motor auto-run disabled.", _ENV_AUTO_RUN_PERCENT, raw)
+        return None
+    if not (MIN_RUN_PERCENT <= percent <= MAX_RUN_PERCENT):
+        logger.error(
+            "%s=%d is outside %d-%d; motor auto-run disabled.",
+            _ENV_AUTO_RUN_PERCENT, percent, MIN_RUN_PERCENT, MAX_RUN_PERCENT,
+        )
+        return None
+    return percent
 
 
 @dataclass(frozen=True)

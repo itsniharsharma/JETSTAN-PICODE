@@ -12,11 +12,12 @@ needs to change.
 ``critical=True``: a failure in either blocks every downstream task
 (compile, flash, telemetry) via ``dag.py``'s existing critical-failure
 propagation - a half-provisioned host must never silently proceed to
-flash firmware or report itself operational. Neither ARM nor TEST is
-ever sent by anything in this file - see ``motor_test.ino``'s own header
-comment and ``software/cli.py``'s docstring on why motor activation must
-always be a deliberate, human-invoked action, never a side effect of
-environment preparation or a software update.
+flash firmware or report itself operational. Nothing in this file sends
+ARM, TEST or RUN itself. The one deliberate exception to "motor activation
+is human-invoked" is opt-in per device: with MOTOR_AUTO_RUN_PERCENT set
+in agent.env, start_serial_telemetry runs the motor continuously once
+the link is up (see ``motor_control.auto_run_percent_from_env``) - so on
+such a device, a deploy or restart DOES start the motor.
 """
 
 from __future__ import annotations
@@ -90,13 +91,16 @@ def _verify_or_flash_arduino_task() -> str:
 def _start_serial_telemetry_task() -> None:
     from software.arduino_updates.config import ArduinoConfig
     from software.arduino_updates.discovery import resolve_port
+    from software.sensors.motor_control import auto_run_percent_from_env
     from software.sensors.serial_telemetry import start_serial_telemetry
 
     config = ArduinoConfig.from_env()
     if not config.enabled:
         return
     port = resolve_port(config.port)
-    start_serial_telemetry(port, config.baud, config.state_dir)
+    start_serial_telemetry(
+        port, config.baud, config.state_dir, auto_run_percent=auto_run_percent_from_env()
+    )
 
 
 def build_pipeline() -> list[Task]:

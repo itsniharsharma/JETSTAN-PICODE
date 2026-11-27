@@ -33,6 +33,7 @@ import logging
 import math
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -92,6 +93,13 @@ _HEARTBEAT_INTERVAL_SECONDS = 1.0
 # may preempt it.
 _STAGE_RUNNING = "running"
 
+# Auto-run (MOTOR_AUTO_RUN_PERCENT): the first attempt waits a moment after
+# the port opens - opening it resets an Uno, and its bootloader swallows
+# anything sent in the first ~2s - then any failed or ended run is retried
+# at this interval (unless an operator stopped it).
+_AUTO_RUN_INITIAL_DELAY_SECONDS = 3.0
+_AUTO_RUN_RETRY_SECONDS = 10.0
+
 
 @dataclass
 class _TestSequence:
@@ -128,9 +136,17 @@ def start_serial_telemetry(
     baud: int,
     state_dir: Path,
     open_connection: Callable[[], SerialPort] | None = None,
+    auto_run_percent: int | None = None,
 ) -> None:
     """Start the background thread that reads the Arduino and publishes
     readings under ``state_dir``. Fire-and-forget: returns immediately.
+
+    ``auto_run_percent`` (from MOTOR_AUTO_RUN_PERCENT - see
+    ``motor_control.auto_run_percent_from_env``) makes the motor run
+    continuously at that duty cycle as soon as the link is up, and brings
+    it back whenever it drops to SAFE, unless an operator stopped it
+    (``jetstan-ev stop-motor``) since this process started. ``None`` (the
+    default) keeps motor activation strictly human-invoked.
 
     ``open_connection`` defaults to a real USB-serial connection (via
     ``software.infrastructure.hardware.serial_port.open_real_serial_port``)
@@ -161,16 +177,20 @@ def start_serial_telemetry(
         open_connection = lambda: open_real_serial_port(port, baud, _READ_TIMEOUT_SECONDS)  # noqa: E731
 
     thread = threading.Thread(
-        target=_run_forever, args=(open_connection, state_dir), daemon=True
+        target=_run_forever, args=(open_connection, state_dir, auto_run_percent), daemon=True
     )
     thread.start()
     logger.info("Serial telemetry reader started on %s @ %d baud", port, baud)
+    if auto_run_percent is not None:
+        logger.info("Motor auto-run enabled: continuous %d%% once the Arduino link is up.", auto_run_percent)
 
 
-def _run_forever(open_connection: Callable[[], SerialPort], state_dir: Path) -> None:
+def _run_forever(
+    open_connection: Callable[[], SerialPort], state_dir: Path, auto_run_percent: int | None = None
+) -> None:
     while True:
         try:
-            _read_and_publish_forever(open_connection, state_dir)
+            _read_and_publish_forever(open_connection, state_dir, auto_run_percent)
         except Exception:  # noqa: BLE001 - a disconnect/bad line must never kill this loop
             logger.exception(
                 "Serial telemetry read failed; reconnecting in %ss.",
@@ -179,16 +199,22 @@ def _run_forever(open_connection: Callable[[], SerialPort], state_dir: Path) -> 
         time.sleep(_RECONNECT_DELAY_SECONDS)
 
 
-def _read_and_publish_forever(open_connection: Callable[[], SerialPort], state_dir: Path) -> None:
+def _read_and_publish_forever(
+    open_connection: Callable[[], SerialPort], state_dir: Path, auto_run_percent: int | None = None
+) -> None:
     target_path = state_dir / TELEMETRY_FILENAME
     last_forwarded_command_at = 0.0
     last_seen_test_request_at = 0.0
     active_test: _TestSequence | None = None
+    # Auto-run bookkeeping (unused unless auto_run_percent is set).
+    operator_stopped = False
+    next_auto_run_at = time.time() + _AUTO_RUN_INITIAL_DELAY_SECONDS
 
     _invalidate_pre_existing_test_request(state_dir)
 
     with open_connection() as connection:
         while True:
+            had_sequence = active_test is not None
             raw_line = connection.readline()
             if raw_line:
                 reading = _parse_line(raw_line)
@@ -211,6 +237,7 @@ def _read_and_publish_forever(open_connection: Callable[[], SerialPort], state_d
                 active_test, last_seen_test_request_at = _start_test_if_requested(
                     connection, state_dir, last_seen_test_request_at
                 )
+                operator_stopped = _operator_intent(active_test, operator_stopped)
             elif active_test.stage == _STAGE_RUNNING:
                 # Continuous run: a new request is still picked up (only a
                 # stop is accepted - see _start_test_if_requested), and the
@@ -220,10 +247,22 @@ def _read_and_publish_forever(open_connection: Callable[[], SerialPort], state_d
                 )
                 if preempting is not None:
                     active_test = preempting
+                    operator_stopped = _operator_intent(active_test, operator_stopped)
                 else:
                     active_test = _tick_test_sequence(connection, state_dir, active_test)
             else:
                 active_test = _tick_test_sequence(connection, state_dir, active_test)
+
+            if auto_run_percent is not None and active_test is None:
+                now = time.time()
+                if had_sequence:
+                    # A sequence just ended (stopped, failed, or the Arduino
+                    # dropped to SAFE) - back off before trying again.
+                    next_auto_run_at = max(next_auto_run_at, now + _AUTO_RUN_RETRY_SECONDS)
+                elif not operator_stopped and now >= next_auto_run_at:
+                    logger.info("Motor auto-run: starting continuous run at %d%%.", auto_run_percent)
+                    active_test = _begin_sequence(connection, _auto_run_request(auto_run_percent))
+                    next_auto_run_at = now + _AUTO_RUN_RETRY_SECONDS
 
 
 def _forward_pending_motor_command(
@@ -386,13 +425,12 @@ def _handle_non_telemetry_line(
         if state_name == "SAFE":
             # Nobody asked to stop (a stop request replaces this sequence
             # before its SAFE arrives): the Arduino stopped on its own -
-            # its watchdog, a reset, or a power glitch. Deliberately NOT
-            # restarted automatically: starting the motor is always a
-            # human decision (see pipeline.py's module docstring).
+            # its watchdog, a reset, or a power glitch. Only auto-run
+            # (MOTOR_AUTO_RUN_PERCENT) starts it again, after a back-off;
+            # otherwise starting the motor stays a human decision.
             logger.warning(
                 "Continuous motor run at %d%% ended: Arduino reported SAFE without a stop "
-                "request (watchdog, reset, or power loss). Not restarting automatically - "
-                "run `jetstan-ev run-motor` again to resume.",
+                "request (watchdog, reset, or power loss).",
                 active_test.request.target_percent,
             )
             return None
@@ -509,14 +547,43 @@ def _start_test_if_requested(
             request.duration_seconds,
             request.request_id,
         )
+    return _begin_sequence(connection, request), request.timestamp
+
+
+def _begin_sequence(connection: SerialPort, request: MotorTestRequest) -> "_TestSequence":
+    """Start a test/run handshake: PING first, to confirm the Arduino's
+    identity before anything else is sent."""
     logger.info("Request accepted - querying Arduino identity.")
     connection.write(b"PING\n")
-    sequence = _TestSequence(
+    return _TestSequence(
         request=request,
         stage="awaiting_pong",
         deadline=time.time() + _PONG_TIMEOUT_SECONDS,
     )
-    return sequence, request.timestamp
+
+
+def _auto_run_request(percent: int) -> MotorTestRequest:
+    """An in-memory MODE_RUN request for auto-run - never written to disk,
+    so boot invalidation and the request-file age check don't apply."""
+    return MotorTestRequest(
+        timestamp=time.time(),
+        target_percent=percent,
+        duration_seconds=0,
+        request_id=f"auto-run-{uuid.uuid4().hex}",
+        mode=MODE_RUN,
+    )
+
+
+def _operator_intent(sequence: "_TestSequence | None", operator_stopped: bool) -> bool:
+    """A stop request pauses auto-run for the rest of this process; an
+    explicit run request resumes it. Anything else leaves it unchanged."""
+    if sequence is None:
+        return operator_stopped
+    if sequence.request.mode == MODE_STOP:
+        return True
+    if sequence.request.mode == MODE_RUN:
+        return False
+    return operator_stopped
 
 
 def _tick_test_sequence(

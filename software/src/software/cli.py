@@ -6,9 +6,10 @@ None of them is ever called by OTA installation, firmware flashing,
 activation, or any health check - see ``software/deployment/pipeline.py``
 and ``motor_test.ino``'s own header comment on why motor activation must
 always be a deliberate, human-invoked action, never a side effect of a
-software update. A continuous run also ends (and is not resumed) if
-jetstan-agent restarts or loses the serial link: the firmware's watchdog
-stops the motor within HOST_TIMEOUT_MS of the heartbeats stopping.
+software update. A continuous run also ends if jetstan-agent restarts or
+loses the serial link (the firmware's watchdog stops the motor within
+HOST_TIMEOUT_MS of the heartbeats stopping) - and is only started again
+by the agent itself on a device with MOTOR_AUTO_RUN_PERCENT set.
 
 This module only writes a request file and polls for a result -
 sending PING/ARM/TEST/STATUS over the serial link itself is entirely
@@ -161,8 +162,8 @@ def _run_motor_continuously(percent: int) -> int:
     print("RESULT: RUNNING")
     print(
         "The motor keeps running until `jetstan-ev stop-motor`. It also stops on its own "
-        "within 3s if jetstan-agent stops or the USB link drops, and is NOT restarted "
-        "automatically after that."
+        "within 3s if jetstan-agent stops or the USB link drops (with MOTOR_AUTO_RUN_PERCENT "
+        "set, the agent starts it again once the link is back)."
     )
     return 0
 
