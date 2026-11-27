@@ -50,6 +50,7 @@ class _FakeDocker:
         self.container_running = set(container_running)
         self.repo_digests = repo_digests if repo_digests is not None else [_DIGEST_REF]
         self.calls: list[tuple] = []
+        self.timeouts: dict[tuple, float] = {}
 
     def __call__(self, argv, **kwargs):
         # argv is the whole ["docker", "pull", "image@digest", ...] list -
@@ -57,6 +58,7 @@ class _FakeDocker:
         # argument), same as docker_updater._docker's real invocation.
         args = tuple(argv[1:])  # drop the leading "docker"
         self.calls.append(args)
+        self.timeouts[args] = kwargs.get("timeout")
         subcommand = args[0]
 
         if subcommand in self.responses:
@@ -64,11 +66,13 @@ class _FakeDocker:
 
         if subcommand == "inspect":
             name = args[1]
+            if name not in self.container_exists:
+                # Real Docker's wording for a missing container/object.
+                return _completed(1, stderr=f"Error: No such object: {name}")
             if "{{.State.Running}}" in args:
-                running = name in self.container_running
-                return _completed(0 if name in self.container_exists else 1, stdout=str(running).lower())
+                return _completed(0, stdout=str(name in self.container_running).lower())
             # existence check: {{.Id}}
-            return _completed(0 if name in self.container_exists else 1, stdout="abc123")
+            return _completed(0, stdout="abc123")
 
         if subcommand == "image" and args[1] == "inspect":
             return _completed(0, stdout=json.dumps(self.repo_digests))
@@ -404,6 +408,114 @@ def test_docker_command_timeout_is_handled_gracefully(mocker) -> None:
 
     state = json.loads(docker_updater._STATE_PATH.read_text())
     assert state["status"] == "failed"
+
+
+# ---- 22b. Slow / failed container switch (a loaded Pi: `docker stop`
+# took ~47s, the old 15s CLI timeouts expired, an inconclusive
+# `docker inspect` was read as "no container", the new container then
+# collided with the old one by name, and the rollback moved the ORIGINAL
+# container aside - leaving nothing running) ----
+
+_TIMED_OUT = _completed(124, stderr="docker command timed out after 80s")
+
+
+def _seed_active(version: str = "0.1.11") -> None:
+    docker_updater._write_state(
+        {
+            "schema_version": 1,
+            "active": {
+                "version": version,
+                "image": f"{_IMAGE}:{version}",
+                "digest": "sha256:" + "11" * 32,
+                "container_name": "jetstan-edge",
+            },
+            "previous": None,
+            "status": "active",
+            "last_deployment_at": None,
+            "last_failure_reason": None,
+        }
+    )
+
+
+def test_stop_gets_a_grace_period_and_a_cli_timeout_longer_than_it(mocker) -> None:
+    fake = _FakeDocker(container_exists={"jetstan-edge"}, container_running={"jetstan-edge"})
+    _install_fake_docker(mocker, fake)
+    _healthy(mocker)
+
+    docker_updater.apply_deployment(image=_FULL_IMAGE, version=_VERSION, digest=_DIGEST)
+
+    stop_call = ("stop", "-t", str(docker_updater._STOP_GRACE_SECONDS), "jetstan-edge")
+    assert stop_call in fake.calls
+    assert fake.timeouts[stop_call] > docker_updater._STOP_GRACE_SECONDS
+
+
+@pytest.mark.parametrize("failing_step", ["stop", "rename"])
+def test_failing_to_set_aside_the_running_container_aborts_without_starting_the_new_one(
+    mocker, failing_step
+) -> None:
+    fake = _FakeDocker(
+        container_exists={"jetstan-edge"},
+        container_running={"jetstan-edge"},
+        responses={failing_step: _TIMED_OUT},
+    )
+    _install_fake_docker(mocker, fake)
+    _healthy(mocker)
+    _seed_active()
+
+    docker_updater.apply_deployment(image=_FULL_IMAGE, version=_VERSION, digest=_DIGEST)
+
+    assert [c for c in fake.calls if c[0] == "run"] == []
+    assert ("rename", "jetstan-edge", "jetstan-edge-failed") not in fake.calls
+    assert ("start", "jetstan-edge") in fake.calls  # the old container is brought back up
+    state = json.loads(docker_updater._STATE_PATH.read_text())
+    assert state["status"] == "failed"
+    assert state["active"]["version"] == "0.1.11"
+    assert "aborted before switching containers" in state["last_failure_reason"]
+
+
+def test_inconclusive_inspect_is_never_mistaken_for_a_missing_container(mocker) -> None:
+    fake = _FakeDocker(
+        container_exists={"jetstan-edge"},
+        container_running={"jetstan-edge"},
+        responses={"inspect": _TIMED_OUT},
+    )
+    _install_fake_docker(mocker, fake)
+    _healthy(mocker)
+    _seed_active()
+
+    docker_updater.apply_deployment(image=_FULL_IMAGE, version=_VERSION, digest=_DIGEST)
+
+    touched = [c for c in fake.calls if c[0] in ("run", "stop", "rename", "rm")]
+    assert touched == []  # nothing about the running container was changed
+    state = json.loads(docker_updater._STATE_PATH.read_text())
+    assert state["status"] == "failed"
+    assert state["active"]["version"] == "0.1.11"
+
+
+def test_rollback_never_moves_the_original_container_aside(mocker) -> None:
+    # `rename` reports success but the name never actually moves (the
+    # response override bypasses the fake's own rename bookkeeping), so
+    # `run` collides with the original container by name - the end state
+    # of the incident above.
+    fake = _FakeDocker(
+        container_exists={"jetstan-edge"},
+        container_running={"jetstan-edge"},
+        responses={
+            "rename": _completed(0),
+            "run": _completed(125, stderr='Conflict. The container name "/jetstan-edge" is already in use'),
+        },
+    )
+    _install_fake_docker(mocker, fake)
+    _healthy(mocker)
+    _seed_active()
+
+    docker_updater.apply_deployment(image=_FULL_IMAGE, version=_VERSION, digest=_DIGEST)
+
+    assert ("rename", "jetstan-edge", "jetstan-edge-failed") not in fake.calls
+    assert ("start", "jetstan-edge") in fake.calls
+    state = json.loads(docker_updater._STATE_PATH.read_text())
+    assert state["status"] == "rolled_back"
+    assert state["active"]["version"] == "0.1.11"
 
 
 # ---- 23. Registry authentication failure ----

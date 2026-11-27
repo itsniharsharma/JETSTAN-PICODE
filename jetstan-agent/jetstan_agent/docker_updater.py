@@ -101,7 +101,17 @@ _LOGIN_TIMEOUT_SECONDS = 15
 _PULL_TIMEOUT_SECONDS = 300  # matches updater.py's own _PIP_TIMEOUT_SECONDS convention
 _INSPECT_TIMEOUT_SECONDS = 15
 _RUN_TIMEOUT_SECONDS = 30
-_LIFECYCLE_TIMEOUT_SECONDS = 15  # stop/rename/rm/start
+# rename/rm/start/inspect. Generous on purpose: on a Raspberry Pi that has
+# just extracted a large image, the SD card is saturated and the Docker
+# daemon can take tens of seconds to answer anything touching a container
+# (observed: a `docker stop` taking ~47s, with every concurrent
+# `docker inspect` on that container blocked behind it).
+_LIFECYCLE_TIMEOUT_SECONDS = 60
+# `docker stop -t <grace>`: SIGTERM, then SIGKILL after <grace> seconds.
+# The CLI timeout must comfortably exceed the grace period, or the CLI is
+# killed while the daemon is still mid-stop and every later step races it.
+_STOP_GRACE_SECONDS = 20
+_STOP_TIMEOUT_SECONDS = _STOP_GRACE_SECONDS + 60
 
 _DIGEST_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
 # Deliberately close to Docker's own tag-name grammar - just enough to
@@ -275,9 +285,25 @@ def _verify_pulled_digest(digest_ref: str, expected_digest: str) -> None:
 # ---------------------------------------------------------------------
 
 
+def _is_no_such_container(result: subprocess.CompletedProcess[str]) -> bool:
+    stderr = result.stderr.lower()
+    return "no such object" in stderr or "no such container" in stderr
+
+
 def _container_exists(name: str) -> bool:
+    """True/False only when Docker gives a definite answer. Any other
+    failure (a timeout, the daemon being unreachable) raises instead of
+    being read as "doesn't exist" - that misreading is what once made a
+    deployment skip setting the running container aside and then collide
+    with it by name (see _LIFECYCLE_TIMEOUT_SECONDS)."""
     result = _docker("inspect", name, "--format", "{{.Id}}")
-    return result.returncode == 0
+    if result.returncode == 0:
+        return True
+    if _is_no_such_container(result):
+        return False
+    raise DockerCommandError(
+        f"could not determine whether container {name} exists: {result.stderr.strip()}"
+    )
 
 
 def _container_running(name: str) -> bool:
@@ -286,27 +312,31 @@ def _container_running(name: str) -> bool:
 
 
 def _stop_if_exists(name: str) -> None:
-    if _container_exists(name):
-        _docker("stop", name)
+    if not _container_exists(name):
+        return
+    result = _docker("stop", "-t", str(_STOP_GRACE_SECONDS), name, timeout=_STOP_TIMEOUT_SECONDS)
+    if result.returncode != 0:
+        raise DockerCommandError(f"docker stop {name} failed: {result.stderr.strip()}")
 
 
 def _remove_if_exists(name: str) -> None:
-    if _container_exists(name):
-        _docker("rm", "-f", name)
+    if not _container_exists(name):
+        return
+    result = _docker("rm", "-f", name)
+    if result.returncode != 0:
+        raise DockerCommandError(f"docker rm {name} failed: {result.stderr.strip()}")
 
 
-def _rename_if_exists(old: str, new: str) -> bool:
-    if not _container_exists(old):
-        return False
+def _rename(old: str, new: str) -> None:
     result = _docker("rename", old, new)
     if result.returncode != 0:
-        logger.error("Failed to rename container %s -> %s: %s", old, new, result.stderr.strip())
-        return False
-    return True
+        raise DockerCommandError(f"docker rename {old} -> {new} failed: {result.stderr.strip()}")
 
 
 def _start(name: str) -> None:
-    _docker("start", name)
+    result = _docker("start", name)
+    if result.returncode != 0:
+        logger.error("docker start %s failed: %s", name, result.stderr.strip())
 
 
 def _run_new_container(digest_ref: str) -> None:
@@ -450,15 +480,29 @@ def apply_deployment(*, image: str | None, version: str | None, digest: str | No
         return
 
     previous = state.get("active")
-    old_existed = _container_exists(_CONTAINER_NAME)
 
-    if old_existed:
-        # Stop + preserve the old container ONLY now, after the new
-        # image is pulled and verified - never before (see module
-        # docstring's rollback-atomicity requirement).
-        _stop_if_exists(_CONTAINER_NAME)
-        _remove_if_exists(_PREVIOUS_CONTAINER_NAME)  # clear any stale leftover
-        _rename_if_exists(_CONTAINER_NAME, _PREVIOUS_CONTAINER_NAME)
+    try:
+        old_existed = _container_exists(_CONTAINER_NAME)
+        if old_existed:
+            # Stop + preserve the old container ONLY now, after the new
+            # image is pulled and verified - never before (see module
+            # docstring's rollback-atomicity requirement). Every step
+            # here must verifiably succeed: the new container is only
+            # started once the old one is confirmed out of the way under
+            # _PREVIOUS_CONTAINER_NAME.
+            _stop_if_exists(_CONTAINER_NAME)
+            _remove_if_exists(_PREVIOUS_CONTAINER_NAME)  # clear any stale leftover
+            _rename(_CONTAINER_NAME, _PREVIOUS_CONTAINER_NAME)
+    except DockerCommandError as exc:
+        logger.error(
+            "Could not safely set aside the current container; aborting deployment of %s "
+            "without starting it: %s",
+            version,
+            exc,
+        )
+        _restart_current_container()
+        _record_failure(f"aborted before switching containers: {exc}", rolled_back=False)
+        return
 
     try:
         _run_new_container(digest_ref)
@@ -473,7 +517,13 @@ def apply_deployment(*, image: str | None, version: str | None, digest: str | No
         return
 
     if old_existed:
-        _remove_if_exists(_PREVIOUS_CONTAINER_NAME)
+        try:
+            _remove_if_exists(_PREVIOUS_CONTAINER_NAME)
+        except DockerCommandError as exc:
+            # The new version is already live and healthy - a leftover
+            # "-previous" container is untidy, not a reason to fail.
+            # The next deployment clears it before reusing the name.
+            logger.warning("Could not remove %s after a successful deployment: %s", _PREVIOUS_CONTAINER_NAME, exc)
 
     _write_state(
         {
@@ -493,28 +543,83 @@ def apply_deployment(*, image: str | None, version: str | None, digest: str | No
     logger.info("Docker deployment of %s succeeded and is now active.", version)
 
 
+def _restart_current_container() -> None:
+    """Best-effort, never raises: make sure whatever is named
+    _CONTAINER_NAME is running again after a deployment aborted before
+    any switch happened. `docker start` on an already-running container
+    is a no-op; a container stopped by an explicit `docker stop` is NOT
+    restarted by Docker's own `--restart unless-stopped` policy, so this
+    must be done explicitly."""
+    try:
+        if _container_exists(_CONTAINER_NAME):
+            _start(_CONTAINER_NAME)
+            if not _wait_for_healthy():
+                logger.error(
+                    "CRITICAL: %s did not report healthy after an aborted deployment. "
+                    "Manual intervention needed.",
+                    _CONTAINER_NAME,
+                )
+    except Exception:  # noqa: BLE001 - recovery path must never raise
+        logger.exception("CRITICAL: could not restart %s after an aborted deployment.", _CONTAINER_NAME)
+
+
+def _move_failed_container_aside() -> None:
+    """Preserve the failed NEW container as _FAILED_CONTAINER_NAME for
+    diagnostics. If it can't be renamed, force-remove it instead -
+    restoring the previous version needs the name free, and that matters
+    more than keeping the failed one around. Raises DockerCommandError
+    only if the name still can't be freed."""
+    try:
+        _stop_if_exists(_CONTAINER_NAME)
+        _remove_if_exists(_FAILED_CONTAINER_NAME)  # clear any earlier diagnostic leftover
+        if _container_exists(_CONTAINER_NAME):
+            _rename(_CONTAINER_NAME, _FAILED_CONTAINER_NAME)
+    except DockerCommandError as exc:
+        logger.error("Could not preserve the failed container (%s); force-removing it.", exc)
+        _remove_if_exists(_CONTAINER_NAME)
+
+
 def _rollback(old_existed: bool, previous: dict[str, Any] | None, *, reason: str) -> None:
     """Stop/preserve the failed new container for diagnostics, restore
     the previous one (if any), and record what happened. Never raises -
     called only from apply_deployment's own already-caught failure
     paths."""
-    _stop_if_exists(_CONTAINER_NAME)
-    _remove_if_exists(_FAILED_CONTAINER_NAME)  # clear any earlier diagnostic leftover
-    _rename_if_exists(_CONTAINER_NAME, _FAILED_CONTAINER_NAME)
-
-    if old_existed:
-        _rename_if_exists(_PREVIOUS_CONTAINER_NAME, _CONTAINER_NAME)
-        _start(_CONTAINER_NAME)
-        if not _wait_for_healthy():
+    try:
+        if old_existed and not _container_exists(_PREVIOUS_CONTAINER_NAME):
+            # apply_deployment only starts a new container after the old
+            # one is verifiably renamed to _PREVIOUS_CONTAINER_NAME, so
+            # this should be unreachable. If it ever happens, whatever is
+            # named _CONTAINER_NAME may be the ORIGINAL container - never
+            # move it aside (that is exactly how an earlier version of
+            # this code left a device with nothing running).
             logger.error(
-                "CRITICAL: restored previous container also failed its health check after rollback "
-                "(reason for the new deployment's own failure: %s). Manual intervention needed.",
-                reason,
+                "Rollback found no %s container; leaving %s in place and making sure it runs.",
+                _PREVIOUS_CONTAINER_NAME,
+                _CONTAINER_NAME,
             )
-    else:
-        logger.warning(
-            "Rollback triggered on a device's very first Docker deployment - there is no previous "
-            "container to restore. Reason: %s",
+            _start(_CONTAINER_NAME)
+            restored_ok = _wait_for_healthy()
+        else:
+            _move_failed_container_aside()
+            if old_existed:
+                _rename(_PREVIOUS_CONTAINER_NAME, _CONTAINER_NAME)
+                _start(_CONTAINER_NAME)
+                restored_ok = _wait_for_healthy()
+            else:
+                logger.warning(
+                    "Rollback triggered on a device's very first Docker deployment - there is no "
+                    "previous container to restore. Reason: %s",
+                    reason,
+                )
+                restored_ok = True
+    except Exception as exc:  # noqa: BLE001 - rollback must never raise
+        logger.exception("Rollback could not complete: %s", exc)
+        restored_ok = False
+
+    if old_existed and not restored_ok:
+        logger.error(
+            "CRITICAL: restored previous container also failed its health check after rollback "
+            "(reason for the new deployment's own failure: %s). Manual intervention needed.",
             reason,
         )
 
