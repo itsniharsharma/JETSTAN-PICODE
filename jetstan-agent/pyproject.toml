@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jetstan-agent"
-version = "0.2.23"
+version = "0.2.24"
 description = "Production-grade OTA agent for Linux-based vehicles — MQTT communication backbone."
 readme = "INSTALL.md"
 license = { file = "LICENSE" }

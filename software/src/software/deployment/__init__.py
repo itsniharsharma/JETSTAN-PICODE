@@ -11,13 +11,27 @@ change.
 from __future__ import annotations
 
 import logging
+import os
+import threading
+import time
 
 from software.deployment.dag import DagResult, run_dag
 from software.deployment.pipeline import build_pipeline
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["run_deployment_dag"]
+__all__ = ["run_deployment_dag", "run_deployment_dag_once"]
+
+# Back-off for re-running an incomplete DAG (see _run_until_settled):
+# starts at INITIAL, doubles per attempt, capped at MAX. Overridable per
+# device via the environment (agent.env).
+_ENV_RETRY_INITIAL_SECONDS = "DEPLOYMENT_RETRY_INITIAL_SECONDS"
+_ENV_RETRY_MAX_SECONDS = "DEPLOYMENT_RETRY_MAX_SECONDS"
+_DEFAULT_RETRY_INITIAL_SECONDS = 30.0
+_DEFAULT_RETRY_MAX_SECONDS = 900.0
+
+_worker_lock = threading.Lock()
+_worker: threading.Thread | None = None
 
 # The one task whose own outcome actually determines whether the vehicle
 # runs what this release intends - see _log_activation_verdict below.
@@ -27,8 +41,57 @@ _VALIDATE_TASK_NAME = "validate_environment"
 _TELEMETRY_TASK_NAME = "start_serial_telemetry"
 
 
-def run_deployment_dag() -> DagResult:
-    """Run this project's deployment DAG. Never raises.
+def run_deployment_dag() -> None:
+    """Start this project's deployment DAG on a background worker and
+    return immediately. Never raises, never blocks.
+
+    The agent calls this during start-up. Provisioning can legitimately
+    take minutes (toolchain download on a slow link, first compile,
+    flash) and can fail for reasons that fix themselves (no network yet,
+    Arduino not plugged in yet) - none of which may delay the OTA agent's
+    own start, or the update channel that would deliver a fix. So the DAG
+    runs off the caller's thread, and an incomplete run is retried with a
+    doubling back-off until every task succeeds (see _run_until_settled).
+    Idempotent within a process: a second call while the worker is alive
+    is a no-op.
+    """
+    global _worker
+    with _worker_lock:
+        if _worker is not None and _worker.is_alive():
+            logger.info("Deployment worker already running; not starting another.")
+            return
+        _worker = threading.Thread(target=_run_until_settled, name="deployment-dag", daemon=True)
+        _worker.start()
+
+
+def _run_until_settled() -> None:
+    delay = _retry_seconds(_ENV_RETRY_INITIAL_SECONDS, _DEFAULT_RETRY_INITIAL_SECONDS)
+    ceiling = _retry_seconds(_ENV_RETRY_MAX_SECONDS, _DEFAULT_RETRY_MAX_SECONDS)
+    attempt = 1
+    while True:
+        result = run_deployment_dag_once()
+        if result.outcomes and result.all_succeeded:
+            if attempt > 1:
+                logger.info("Deployment DAG settled on attempt %d.", attempt)
+            return
+        logger.warning(
+            "Deployment DAG attempt %d did not fully succeed; retrying in %ds.", attempt, int(delay)
+        )
+        time.sleep(delay)
+        delay = min(delay * 2, ceiling)
+        attempt += 1
+
+
+def _retry_seconds(env_name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(env_name, default))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def run_deployment_dag_once() -> DagResult:
+    """Run this project's deployment DAG once, synchronously. Never raises.
 
     Mirrors the exact contract
     :func:`software.arduino_updates.sync_firmware_safe` already

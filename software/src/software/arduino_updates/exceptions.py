@@ -54,3 +54,11 @@ class ToolchainError(ArduinoUpdateError):
     platform) is missing or incompatible, and could not be safely
     resolved by software alone - see provisioner.py's own docstring on
     exactly which parts are, and are not, auto-provisioned."""
+
+
+class ToolchainDeferredError(ToolchainError):
+    """The toolchain can't be provisioned *yet* - a precondition outside
+    this software's control isn't met (no route to the download host,
+    not enough free disk). Not a fault in itself: the deployment worker
+    retries automatically once conditions change (see
+    software/deployment/__init__.py)."""

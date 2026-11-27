@@ -136,6 +136,21 @@ def _write_pending_update_marker(previous_version: str | None, target_version: s
         )
 
 
+def update_on_probation() -> bool:
+    """True while a just-installed version hasn't yet proven itself (its
+    pending-update marker still exists - see :func:`mark_update_healthy`).
+
+    A version on probation must still reach MQTT before telling systemd
+    it's ready, so a broken release keeps failing its start and
+    supervisor.py rolls it back. A proven version doesn't: being offline
+    is a normal state for a vehicle, not a failed start (see mqtt.py).
+    """
+    try:
+        return _UPDATE_MARKER_PATH.exists()
+    except OSError:
+        return False
+
+
 def mark_update_healthy() -> None:
     """Clear the pending-update marker: this boot has proven itself alive.
 

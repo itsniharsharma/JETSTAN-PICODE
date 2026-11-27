@@ -58,8 +58,20 @@ class MQTTClient:
         so that even the *initial* connection attempt is retried with
         backoff if the broker is temporarily unreachable — not just
         reconnects after an established session drops.
+
+        Readiness: a proven version reports READY right away, so an
+        offline device (no route to the broker) stays up and keeps
+        retrying instead of being killed by systemd's start timeout and
+        restarted forever. A version on probation after a self-update
+        still reports READY only once connected (see _handle_connect), so
+        a release that can't connect keeps failing its start and gets
+        rolled back by supervisor.py.
         """
         self._start_watchdog_thread()
+
+        if not updater.update_on_probation():
+            sd_notify.notify_ready()
+            logger.info("Agent ready; the broker connection is established in the background.")
 
         logger.info(
             "Connecting to %s:%d as client '%s'...",

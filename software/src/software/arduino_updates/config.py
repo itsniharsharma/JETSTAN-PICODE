@@ -40,6 +40,23 @@ _ENV_COMPILE_TIMEOUT_SECONDS = "ARDUINO_COMPILE_TIMEOUT_SECONDS"
 _ENV_ARDUINO_CLI_CONFIG_FILE = "ARDUINO_CLI_CONFIG_FILE"
 _ENV_CORE_VERSION = "ARDUINO_CORE_VERSION"
 _ENV_CLI_MIN_VERSION = "ARDUINO_CLI_MIN_VERSION"
+_ENV_DOWNLOAD_STALL_SECONDS = "ARDUINO_DOWNLOAD_STALL_SECONDS"
+_ENV_DOWNLOAD_MAX_SECONDS = "ARDUINO_DOWNLOAD_MAX_SECONDS"
+_ENV_MIN_FREE_DISK_MB = "ARDUINO_MIN_FREE_DISK_MB"
+_ENV_INDEX_HOST = "ARDUINO_INDEX_HOST"
+
+# Toolchain downloads are judged by progress, not by a fixed duration (a
+# slow link is not a failure): a download is only abandoned after
+# DEFAULT_DOWNLOAD_STALL_SECONDS with no bytes arriving, with
+# DEFAULT_DOWNLOAD_MAX_SECONDS only as an outer safety ceiling.
+DEFAULT_DOWNLOAD_STALL_SECONDS = 120
+DEFAULT_DOWNLOAD_MAX_SECONDS = 1800
+# The arduino:avr core unpacks to a few hundred MB; refuse to start a
+# download that would fill the SD card instead.
+DEFAULT_MIN_FREE_DISK_MB = 600
+# Where arduino-cli fetches its package index and cores from - probed
+# before downloading, so an offline device defers instead of failing slowly.
+DEFAULT_INDEX_HOST = "downloads.arduino.cc"
 
 DEFAULT_ENABLED = False
 DEFAULT_BOARD = "uno"
@@ -140,6 +157,10 @@ class ArduinoConfig:
     # provisioner.py, which only enforces these when configured).
     core_version: str | None
     cli_min_version: str | None
+    download_stall_seconds: int = DEFAULT_DOWNLOAD_STALL_SECONDS
+    download_max_seconds: int = DEFAULT_DOWNLOAD_MAX_SECONDS
+    min_free_disk_mb: int = DEFAULT_MIN_FREE_DISK_MB
+    index_host: str = DEFAULT_INDEX_HOST
 
     @property
     def board_profile(self) -> BoardProfile:
@@ -189,6 +210,14 @@ class ArduinoConfig:
             ),
             core_version=os.environ.get(_ENV_CORE_VERSION) or None,
             cli_min_version=os.environ.get(_ENV_CLI_MIN_VERSION) or None,
+            download_stall_seconds=int(
+                os.environ.get(_ENV_DOWNLOAD_STALL_SECONDS, DEFAULT_DOWNLOAD_STALL_SECONDS)
+            ),
+            download_max_seconds=int(
+                os.environ.get(_ENV_DOWNLOAD_MAX_SECONDS, DEFAULT_DOWNLOAD_MAX_SECONDS)
+            ),
+            min_free_disk_mb=int(os.environ.get(_ENV_MIN_FREE_DISK_MB, DEFAULT_MIN_FREE_DISK_MB)),
+            index_host=os.environ.get(_ENV_INDEX_HOST, DEFAULT_INDEX_HOST).strip() or DEFAULT_INDEX_HOST,
         )
 
 

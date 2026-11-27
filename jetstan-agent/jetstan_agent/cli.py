@@ -12,6 +12,8 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+import threading
+from typing import Callable
 
 from jetstan_agent import docker_updater, service_cli
 from jetstan_agent.agent import JetstanAgent
@@ -90,15 +92,33 @@ def _run() -> int:
         logger.error("Configuration error: %s", exc)
         return 1
 
-    _run_deployment_pipeline()
-    docker_updater.reconcile_on_startup()
+    # Neither may delay the MQTT loop: hardware provisioning (toolchain
+    # downloads, compiling, flashing) can take minutes on a slow link, and
+    # anything that holds up the OTA channel also blocks the one path that
+    # could deliver a fix for it.
+    _start_background("deployment-pipeline", _run_deployment_pipeline)
+    _start_background("docker-reconcile", docker_updater.reconcile_on_startup)
 
     JetstanAgent(config=config).run()
     return 0
 
 
+def _start_background(name: str, target: Callable[[], object]) -> None:
+    """Run a best-effort startup step on a daemon thread. Never raises -
+    a failure inside ``target`` is logged, not propagated."""
+
+    def _guarded() -> None:
+        try:
+            target()
+        except Exception:  # noqa: BLE001 - a startup step must never take the agent down
+            logger.exception("Background startup step '%s' failed.", name)
+
+    threading.Thread(target=_guarded, name=name, daemon=True).start()
+
+
 def _run_deployment_pipeline() -> None:
-    """Best-effort post-update deployment steps before the MQTT loop starts.
+    """Best-effort post-update deployment steps, run alongside the MQTT loop
+    (on a background thread - see ``_run``), never ahead of it.
 
     Optional and self-contained, the same way ``software.handlers``
     custom MQTT commands are: if ``software.deployment`` isn't present,

@@ -215,3 +215,14 @@ def test_trigger_restart_shuts_down_logging_and_exits(mocker) -> None:
 
     shutdown.assert_called_once()
     exit_mock.assert_called_once_with(0)
+
+
+def test_update_on_probation_tracks_the_pending_marker(mocker, tmp_path) -> None:
+    marker = tmp_path / "update_state.json"
+    mocker.patch.object(updater, "_UPDATE_MARKER_PATH", marker)
+
+    assert updater.update_on_probation() is False
+    marker.write_text("{}")
+    assert updater.update_on_probation() is True
+    updater.mark_update_healthy()
+    assert updater.update_on_probation() is False

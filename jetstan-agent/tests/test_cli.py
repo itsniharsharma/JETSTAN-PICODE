@@ -9,11 +9,55 @@ both things at once.
 from __future__ import annotations
 
 import builtins
+import threading
 
 import pytest
 
 from jetstan_agent.cli import _run, main
+from jetstan_agent.cli import _start_background as real_start_background
 from jetstan_agent.config import ConfigError
+
+
+@pytest.fixture(autouse=True)
+def _inline_background_steps(mocker):
+    """_run() launches its startup steps on daemon threads; run them inline
+    here so assertions about them never race a thread. The real threaded
+    helper is covered by its own tests below (real_start_background)."""
+    mocker.patch("jetstan_agent.cli._start_background", side_effect=lambda name, target: target())
+
+
+def test_background_step_does_not_block_the_caller() -> None:
+    release = threading.Event()
+    finished = threading.Event()
+
+    def _slow_step() -> None:
+        release.wait(timeout=5)
+        finished.set()
+
+    real_start_background("slow-step", _slow_step)  # must return while the step is still running
+
+    assert not finished.is_set()
+    release.set()
+    assert finished.wait(timeout=5)
+
+
+def test_background_step_failure_is_logged_not_raised(caplog) -> None:
+    done = threading.Event()
+
+    def _broken_step() -> None:
+        try:
+            raise RuntimeError("boom")
+        finally:
+            done.set()
+
+    real_start_background("broken-step", _broken_step)
+
+    assert done.wait(timeout=5)
+    for _ in range(50):  # the log record lands just after the finally block
+        if any("broken-step" in r.getMessage() for r in caplog.records):
+            break
+        threading.Event().wait(0.02)
+    assert any("broken-step" in r.getMessage() for r in caplog.records)
 
 
 def test_bare_invocation_defaults_to_run(mocker) -> None:

@@ -83,6 +83,24 @@ def _wait_for_queue_drained(port: ReactiveSimulatedSerialPort) -> None:
         time.sleep(_DRAIN_POLL_INTERVAL_SECONDS)
 
 
+_READING_GRACE_SECONDS = 5.0
+
+
+def _latest_reading_with_grace(state_dir: Path):
+    """The latest reading - and if none has landed yet, keep polling for
+    up to _READING_GRACE_SECONDS instead of failing on the first look.
+    A fixed _SETTLE_SECONDS alone was too short on a loaded CI runner
+    (e.g. while the reader thread is also logging a traceback), which made
+    builds fail at random. Only the "nothing yet" case waits longer, so a
+    scenario's normal timing is unchanged."""
+    deadline = time.monotonic() + _READING_GRACE_SECONDS
+    reading = telemetry_store.read_latest_telemetry(state_dir)
+    while reading is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+        reading = telemetry_store.read_latest_telemetry(state_dir)
+    return reading
+
+
 def _run_telemetry_scenario(scenario: Scenario) -> tuple[bool, str]:
     state_dir = _new_state_dir()
     port = ReactiveSimulatedSerialPort(scenario)
@@ -93,7 +111,7 @@ def _run_telemetry_scenario(scenario: Scenario) -> tuple[bool, str]:
     # atomic_write() finishes landing on disk - this covers that
     # remaining gap, not the whole scenario.
     time.sleep(_SETTLE_SECONDS)
-    reading = telemetry_store.read_latest_telemetry(state_dir)
+    reading = _latest_reading_with_grace(state_dir)
 
     if scenario.name == "sensor_dropout":
         if reading is None:

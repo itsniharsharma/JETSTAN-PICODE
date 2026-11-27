@@ -131,3 +131,32 @@ def test_handle_message_forwards_topic_and_payload(mocker) -> None:
     client._handle_message(mock_paho_client, None, message)
 
     on_message.assert_called_once_with("jetstan/demo/update", b"hello")
+
+
+def test_proven_version_reports_ready_before_the_broker_is_reached(mocker, monkeypatch) -> None:
+    """Offline is a normal state for a vehicle: a proven version must not
+    depend on reaching the broker to count as started, or systemd kills
+    and restarts it every TimeoutStartSec while there's no network."""
+    monkeypatch.delenv("WATCHDOG_USEC", raising=False)
+    mocker.patch("jetstan_agent.mqtt.updater.update_on_probation", return_value=False)
+    notify_ready = mocker.patch("jetstan_agent.mqtt.sd_notify.notify_ready")
+    client, mock_paho_client = _build_client(mocker)
+
+    client.run_forever()
+
+    notify_ready.assert_called_once()
+    mock_paho_client.loop_forever.assert_called_once()
+
+
+def test_version_on_probation_reports_ready_only_after_connecting(mocker, monkeypatch) -> None:
+    """A just-installed version must still prove it can reach the broker
+    before reporting READY, so a broken release fails its start and
+    supervisor.py rolls it back."""
+    monkeypatch.delenv("WATCHDOG_USEC", raising=False)
+    mocker.patch("jetstan_agent.mqtt.updater.update_on_probation", return_value=True)
+    notify_ready = mocker.patch("jetstan_agent.mqtt.sd_notify.notify_ready")
+    client, _ = _build_client(mocker)
+
+    client.run_forever()
+
+    notify_ready.assert_not_called()
