@@ -44,6 +44,8 @@ _EXPECTED_DETAIL_SUBSTRINGS = {
     "motor_test_arduino_not_responding": "ARDUINO_NOT_RESPONDING",
     "motor_test_arm_rejected": "UNEXPECTED_STATE",
     "motor_test_test_command_rejected": "TEST_REJECTED",
+    "motor_run_continuous": "then stopped: motor stopped",
+    "motor_run_stopped_by_arduino": "did not restart",
 }
 
 

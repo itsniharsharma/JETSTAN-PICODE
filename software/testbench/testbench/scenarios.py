@@ -47,7 +47,9 @@ def _vehicle_scenario(
     return Scenario(name, description, lines=lines)
 
 
-WriteReaction = tuple[Callable[[bytes], bool], list[bytes]]
+# Replies are either a fixed list, or a callable given the written bytes -
+# the latter lets a scenario keep its own state (see _StatefulArduino).
+WriteReaction = tuple[Callable[[bytes], bool], "list[bytes] | Callable[[bytes], list[bytes]]"]
 
 
 @dataclass
@@ -73,7 +75,7 @@ class ReactiveSimulatedSerialPort(SimulatedSerialPort):
         result = super().write(data)
         for predicate, replies in self._reactions:
             if predicate(data):
-                for reply in replies:
+                for reply in replies(data) if callable(replies) else replies:
                     self.queue_line(reply)
                 break
         return result
@@ -254,6 +256,81 @@ def motor_test_test_command_rejected() -> Scenario:
     )
 
 
+# ---- Continuous-run scenarios (RUN:<pct>, no duration limit) ----
+
+
+class _StatefulArduino:
+    """Mirrors motor_test.ino's SAFE/ARMED/RUNNING state machine closely
+    enough for the continuous-run handshake: ARM only from SAFE, RUN only
+    from ARMED and only up to MAX_RUN_PERCENT, STOP from anywhere, and
+    STATUS reporting the current state. ``trip_after_running`` simulates
+    the firmware stopping on its own (watchdog/reset) right after the run
+    starts."""
+
+    MAX_RUN_PERCENT = 70
+
+    def __init__(self, *, trip_after_running: bool = False) -> None:
+        self.state, self.percent = "SAFE", 0
+        self._trip_after_running = trip_after_running
+
+    def _report(self) -> list[bytes]:
+        return [f"STATE:{self.state}:{self.percent}\n".encode("ascii")]
+
+    def arm(self, _written: bytes) -> list[bytes]:
+        if self.state == "SAFE":
+            self.state = "ARMED"
+        return self._report()
+
+    def run(self, written: bytes) -> list[bytes]:
+        try:
+            percent = int(written[len(b"RUN:"):].strip())
+        except ValueError:
+            return []  # malformed - ignored, like the firmware
+        if self.state == "ARMED" and 0 < percent <= self.MAX_RUN_PERCENT:
+            self.state, self.percent = "RUNNING", percent
+            return self._report()
+        return []  # rejected - ignored, state unchanged
+
+    def status(self, _written: bytes) -> list[bytes]:
+        if self._trip_after_running and self.state == "RUNNING":
+            self.state, self.percent = "SAFE", 0
+        return self._report()
+
+    def stop(self, _written: bytes) -> list[bytes]:
+        self.state, self.percent = "SAFE", 0
+        return self._report()
+
+    def reactions(self) -> list[WriteReaction]:
+        return [
+            (lambda w: w == b"PING\n", [b"PONG:0.2.0:uno\n"]),
+            (lambda w: w == b"ARM\n", self.arm),
+            (lambda w: w.startswith(b"RUN:"), self.run),
+            (lambda w: w == b"STATUS\n", self.status),
+            (lambda w: w == b"STOP\n", self.stop),
+        ]
+
+
+def motor_run_continuous() -> Scenario:
+    """A cooperative Arduino: ARM -> RUN:70 keeps RUNNING across many
+    heartbeats, until STOP."""
+    return Scenario(
+        "motor_run_continuous",
+        "Continuous run keeps running until an explicit stop.",
+        write_reactions=_StatefulArduino().reactions(),
+    )
+
+
+def motor_run_stopped_by_arduino() -> Scenario:
+    """Fault injection: the Arduino drops back to SAFE on its own while
+    running (watchdog/reset). The host must notice and must NOT re-ARM or
+    re-RUN by itself - starting the motor is always a human decision."""
+    return Scenario(
+        "motor_run_stopped_by_arduino",
+        "Arduino stops on its own mid-run; host must not restart it.",
+        write_reactions=_StatefulArduino(trip_after_running=True).reactions(),
+    )
+
+
 ALL_SCENARIOS: dict[str, Callable[[], Scenario]] = {
     "normal_operation": normal_operation,
     "sensor_dropout": sensor_dropout,
@@ -269,4 +346,6 @@ ALL_SCENARIOS: dict[str, Callable[[], Scenario]] = {
     "motor_test_arduino_not_responding": motor_test_arduino_not_responding,
     "motor_test_arm_rejected": motor_test_arm_rejected,
     "motor_test_test_command_rejected": motor_test_test_command_rejected,
+    "motor_run_continuous": motor_run_continuous,
+    "motor_run_stopped_by_arduino": motor_run_stopped_by_arduino,
 }

@@ -114,6 +114,19 @@ MAX_TEST_TARGET_PERCENT = 95
 MIN_TEST_DURATION_SECONDS = 1
 MAX_TEST_DURATION_SECONDS = 5
 
+# Continuous run (`jetstan-ev run-motor`) - same request slot and the same
+# boot-invalidation/age protections as the bounded test, but the motor
+# keeps running until `jetstan-ev stop-motor`, or until the host stops
+# heartbeating (motor_test.ino's HOST_TIMEOUT_MS watchdog). MAX matches
+# motor_test.ino's own MAX_RUN_PERCENT, the real safety boundary.
+DEFAULT_RUN_PERCENT = 70
+MIN_RUN_PERCENT = 1
+MAX_RUN_PERCENT = 70
+
+MODE_TEST = "test"
+MODE_RUN = "run"
+MODE_STOP = "stop"
+
 
 @dataclass(frozen=True)
 class MotorTestRequest:
@@ -127,6 +140,10 @@ class MotorTestRequest:
     # build during a mid-upgrade window; write_test_request always sets
     # a real one.
     request_id: Optional[str] = None
+    # MODE_TEST (bounded TEST:<pct>:<s>), MODE_RUN (continuous RUN:<pct>)
+    # or MODE_STOP. A request file from an older build has no mode and is
+    # a bounded test.
+    mode: str = MODE_TEST
 
 
 def write_test_request(
@@ -147,11 +164,37 @@ def write_test_request(
             f"duration_seconds must be between {MIN_TEST_DURATION_SECONDS} and "
             f"{MAX_TEST_DURATION_SECONDS}, got {duration_seconds}."
         )
+    return _write_request(state_dir, MODE_TEST, target_percent, duration_seconds)
+
+
+def write_run_request(state_dir: Path, target_percent: int = DEFAULT_RUN_PERCENT) -> MotorTestRequest:
+    """Request a continuous run at ``target_percent`` (PWM duty cycle).
+
+    Raises :class:`ValueError` outside the allowed range - same
+    fail-fast-on-a-typo reasoning as :func:`write_test_request`.
+    """
+    if not (MIN_RUN_PERCENT <= target_percent <= MAX_RUN_PERCENT):
+        raise ValueError(
+            f"target_percent must be between {MIN_RUN_PERCENT} and "
+            f"{MAX_RUN_PERCENT}, got {target_percent}."
+        )
+    return _write_request(state_dir, MODE_RUN, target_percent, 0)
+
+
+def write_stop_request(state_dir: Path) -> MotorTestRequest:
+    """Request the motor be stopped (STOP -> SAFE), whatever it's doing."""
+    return _write_request(state_dir, MODE_STOP, 0, 0)
+
+
+def _write_request(
+    state_dir: Path, mode: str, target_percent: int, duration_seconds: int
+) -> MotorTestRequest:
     request = MotorTestRequest(
         timestamp=time.time(),
         target_percent=target_percent,
         duration_seconds=duration_seconds,
         request_id=uuid.uuid4().hex,
+        mode=mode,
     )
     atomic_write(
         state_dir / TEST_REQUEST_FILENAME,
@@ -161,6 +204,7 @@ def write_test_request(
                 "target_percent": request.target_percent,
                 "duration_seconds": request.duration_seconds,
                 "request_id": request.request_id,
+                "mode": request.mode,
             }
         ),
     )
@@ -186,11 +230,15 @@ def read_pending_test_request(state_dir: Path) -> Optional[MotorTestRequest]:
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return None
     try:
+        mode = payload.get("mode", MODE_TEST)
+        if mode not in (MODE_TEST, MODE_RUN, MODE_STOP):
+            raise ValueError(f"unknown mode {mode!r}")
         return MotorTestRequest(
             timestamp=float(payload["timestamp"]),
             target_percent=int(payload["target_percent"]),
             duration_seconds=int(payload["duration_seconds"]),
             request_id=payload.get("request_id"),
+            mode=mode,
         )
     except (KeyError, TypeError, ValueError):
         logger.warning("Malformed motor test request file at %s, ignoring.", path)

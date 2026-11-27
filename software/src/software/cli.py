@@ -1,11 +1,14 @@
 """``jetstan-ev`` console script.
 
-Currently one subcommand: ``test-motor``, the explicitly-invoked, bounded
-motor test. Never called by OTA installation, firmware flashing,
+Subcommands: ``test-motor`` (bounded, auto-stops after its duration),
+``run-motor`` (continuous, until ``stop-motor``) and ``stop-motor``.
+None of them is ever called by OTA installation, firmware flashing,
 activation, or any health check - see ``software/deployment/pipeline.py``
 and ``motor_test.ino``'s own header comment on why motor activation must
 always be a deliberate, human-invoked action, never a side effect of a
-software update.
+software update. A continuous run also ends (and is not resumed) if
+jetstan-agent restarts or loses the serial link: the firmware's watchdog
+stops the motor within HOST_TIMEOUT_MS of the heartbeats stopping.
 
 This module only writes a request file and polls for a result -
 sending PING/ARM/TEST/STATUS over the serial link itself is entirely
@@ -21,11 +24,17 @@ import time
 
 from software.arduino_updates.config import ArduinoConfig
 from software.sensors.motor_control import (
+    DEFAULT_RUN_PERCENT,
+    MAX_RUN_PERCENT,
     MAX_TEST_DURATION_SECONDS,
     MAX_TEST_TARGET_PERCENT,
+    MIN_RUN_PERCENT,
     MIN_TEST_DURATION_SECONDS,
     MIN_TEST_TARGET_PERCENT,
+    MotorTestRequest,
     read_test_result,
+    write_run_request,
+    write_stop_request,
     write_test_request,
 )
 
@@ -54,15 +63,32 @@ def build_parser() -> argparse.ArgumentParser:
         "--duration", type=int, required=True, help="Test duration in seconds."
     )
 
+    run_motor = subparsers.add_parser(
+        "run-motor",
+        help="Run the motor continuously until `jetstan-ev stop-motor`. Never invoked automatically.",
+    )
+    run_motor.add_argument(
+        "--percent",
+        type=int,
+        default=DEFAULT_RUN_PERCENT,
+        help=f"Duty cycle percent (default {DEFAULT_RUN_PERCENT}, max {MAX_RUN_PERCENT}).",
+    )
+
+    subparsers.add_parser("stop-motor", help="Stop the motor (STOP -> SAFE).")
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.command != "test-motor":
-        build_parser().print_help()
-        return 1
-    return _run_test_motor(args.target, args.duration)
+    if args.command == "test-motor":
+        return _run_test_motor(args.target, args.duration)
+    if args.command == "run-motor":
+        return _run_motor_continuously(args.percent)
+    if args.command == "stop-motor":
+        return _stop_motor()
+    build_parser().print_help()
+    return 1
 
 
 def _run_test_motor(target: int, duration: int) -> int:
@@ -97,13 +123,82 @@ def _run_test_motor(target: int, duration: int) -> int:
     request = write_test_request(config.state_dir, target, duration)
     print("Request sent - waiting for jetstan-agent to sequence PING -> ARM -> TEST -> SAFE...")
 
+    result = _wait_for_result(config.state_dir, request)
+    return _report(result) if result is not None else _report_no_result()
+
+
+def _run_motor_continuously(percent: int) -> int:
+    print("Jetstan EV Motor Run (continuous)")
+    print()
+    # Convenience validation only - motor_test.ino's MAX_RUN_PERCENT is
+    # the real safety boundary (it silently ignores anything above it).
+    if not (MIN_RUN_PERCENT <= percent <= MAX_RUN_PERCENT):
+        print(
+            f"REJECTED: --percent must be between {MIN_RUN_PERCENT} and "
+            f"{MAX_RUN_PERCENT} for this firmware build, got {percent}."
+        )
+        return 1
+
+    config = ArduinoConfig.from_env()
+    if not config.enabled:
+        print("REJECTED: ARDUINO_ENABLED is not set - no Arduino to drive.")
+        return 1
+
+    print(f"Target: {percent}% (continuous)")
+    request = write_run_request(config.state_dir, percent)
+    print("Request sent - waiting for jetstan-agent to sequence PING -> ARM -> RUN...")
+
+    result = _wait_for_result(config.state_dir, request)
+    if result is None:
+        return _report_no_result()
+    if not result.get("passed"):
+        return _report(result)
+
+    print()
+    _print_identity(result)
+    print(f"Detail: {result.get('detail')}")
+    print()
+    print("RESULT: RUNNING")
+    print(
+        "The motor keeps running until `jetstan-ev stop-motor`. It also stops on its own "
+        "within 3s if jetstan-agent stops or the USB link drops, and is NOT restarted "
+        "automatically after that."
+    )
+    return 0
+
+
+def _stop_motor() -> int:
+    print("Jetstan EV Motor Stop")
+    print()
+    config = ArduinoConfig.from_env()
+    if not config.enabled:
+        print("REJECTED: ARDUINO_ENABLED is not set - no Arduino to drive.")
+        return 1
+
+    request = write_stop_request(config.state_dir)
+    print("Request sent - waiting for jetstan-agent to send STOP and confirm SAFE...")
+    result = _wait_for_result(config.state_dir, request)
+    if result is None:
+        return _report_no_result()
+    if not result.get("passed"):
+        return _report(result)
+    print()
+    print("Final state: SAFE")
+    print("RESULT: STOPPED")
+    return 0
+
+
+def _wait_for_result(state_dir, request: MotorTestRequest) -> dict | None:
     deadline = time.monotonic() + _CLI_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
-        result = read_test_result(config.state_dir)
+        result = read_test_result(state_dir)
         if result is not None and result.get("request_id") == request.request_id:
-            return _report(result)
+            return result
         time.sleep(_POLL_INTERVAL_SECONDS)
+    return None
 
+
+def _report_no_result() -> int:
     print()
     print("Final state: unknown (no result received)")
     print(
@@ -115,12 +210,16 @@ def _run_test_motor(target: int, duration: int) -> int:
     return 1
 
 
-def _report(result: dict) -> int:
-    print()
+def _print_identity(result: dict) -> None:
     firmware_version = result.get("firmware_version")
     board = result.get("board")
     if firmware_version and board:
         print(f"Arduino: firmware={firmware_version} board={board}")
+
+
+def _report(result: dict) -> int:
+    print()
+    _print_identity(result)
     print(f"Final state: {result.get('final_state')}")
     print(f"Detail: {result.get('detail')}")
     reason_code = result.get("reason_code")

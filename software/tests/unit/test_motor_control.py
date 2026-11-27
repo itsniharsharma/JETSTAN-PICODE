@@ -116,3 +116,55 @@ def test_write_test_result_omits_identity_on_a_failure_before_pong() -> None:
 
 def test_read_test_result_returns_none_when_absent(tmp_path) -> None:
     assert motor_control.read_test_result(tmp_path) is None
+
+
+# ---- Continuous run / stop requests (same request slot as the test) ----
+
+
+def test_run_request_defaults_to_70_percent_and_round_trips(tmp_path) -> None:
+    request = motor_control.write_run_request(tmp_path)
+
+    read_back = motor_control.read_pending_test_request(tmp_path)
+
+    assert request.target_percent == 70
+    assert read_back is not None
+    assert read_back.mode == motor_control.MODE_RUN
+    assert read_back.target_percent == 70
+    assert read_back.request_id == request.request_id
+
+
+@pytest.mark.parametrize("percent", [0, 71, -5])
+def test_run_request_rejects_out_of_range(tmp_path, percent: int) -> None:
+    with pytest.raises(ValueError, match="between"):
+        motor_control.write_run_request(tmp_path, percent)
+
+
+def test_stop_request_round_trips(tmp_path) -> None:
+    request = motor_control.write_stop_request(tmp_path)
+
+    read_back = motor_control.read_pending_test_request(tmp_path)
+
+    assert read_back is not None
+    assert read_back.mode == motor_control.MODE_STOP
+    assert read_back.request_id == request.request_id
+
+
+def test_request_file_without_a_mode_is_a_bounded_test(tmp_path) -> None:
+    """A request written by an older build (no "mode" key) must still be
+    read as the bounded test it always was - never as a continuous run."""
+    (tmp_path / motor_control.TEST_REQUEST_FILENAME).write_text(
+        '{"timestamp": 1.0, "target_percent": 50, "duration_seconds": 3, "request_id": "abc"}'
+    )
+
+    read_back = motor_control.read_pending_test_request(tmp_path)
+
+    assert read_back is not None
+    assert read_back.mode == motor_control.MODE_TEST
+
+
+def test_request_file_with_an_unknown_mode_is_ignored(tmp_path) -> None:
+    (tmp_path / motor_control.TEST_REQUEST_FILENAME).write_text(
+        '{"timestamp": 1.0, "target_percent": 50, "duration_seconds": 3, "request_id": "abc", "mode": "spin"}'
+    )
+
+    assert motor_control.read_pending_test_request(tmp_path) is None

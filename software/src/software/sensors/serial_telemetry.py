@@ -30,6 +30,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -39,6 +40,8 @@ from typing import Callable
 from software.arduino_updates.state_store import atomic_write
 from software.infrastructure.hardware.serial_port import SerialPort, open_real_serial_port
 from software.sensors.motor_control import (
+    MODE_RUN,
+    MODE_STOP,
     MotorTestRequest,
     clear_pending_test_request,
     read_pending_command,
@@ -83,14 +86,24 @@ _STOP_CONFIRM_MARGIN_SECONDS = 3.0  # added on top of the requested duration
 # why this must stay comfortably below it.
 _HEARTBEAT_INTERVAL_SECONDS = 1.0
 
+# A continuous run (MODE_RUN) sits in this stage, with no deadline, for as
+# long as the motor runs: the loop keeps heartbeating STATUS (which is what
+# keeps motor_test.ino's watchdog from stopping it) and only a stop request
+# may preempt it.
+_STAGE_RUNNING = "running"
+
 
 @dataclass
 class _TestSequence:
-    """In-progress bounded motor test - local to one connection's
-    read loop, never touches the serial port from anywhere else."""
+    """In-progress motor sequence (bounded test, continuous run, or stop)
+    - local to one connection's read loop, never touches the serial port
+    from anywhere else."""
 
     request: MotorTestRequest
-    stage: str  # "awaiting_pong" -> "awaiting_armed" -> "awaiting_running" -> "awaiting_stopped"
+    # test: "awaiting_pong" -> "awaiting_armed" -> "awaiting_running" -> "awaiting_stopped"
+    # run:  "awaiting_pong" -> "awaiting_armed" -> "awaiting_running" -> "running"
+    # stop: "awaiting_stopped"
+    stage: str
     deadline: float
     last_heartbeat: float = 0.0
     firmware_version: str | None = None
@@ -106,6 +119,7 @@ FAILURE_TEST_TIMEOUT = "TEST_TIMEOUT"
 FAILURE_TEST_REJECTED = "TEST_REJECTED"
 FAILURE_STOP_CONFIRM_TIMEOUT = "STOP_CONFIRM_TIMEOUT"
 FAILURE_UNEXPECTED_STATE = "UNEXPECTED_STATE"
+FAILURE_MOTOR_BUSY = "MOTOR_BUSY"
 FAILURE_UNKNOWN = "UNKNOWN"
 
 
@@ -197,6 +211,17 @@ def _read_and_publish_forever(open_connection: Callable[[], SerialPort], state_d
                 active_test, last_seen_test_request_at = _start_test_if_requested(
                     connection, state_dir, last_seen_test_request_at
                 )
+            elif active_test.stage == _STAGE_RUNNING:
+                # Continuous run: a new request is still picked up (only a
+                # stop is accepted - see _start_test_if_requested), and the
+                # heartbeat keeps going otherwise.
+                preempting, last_seen_test_request_at = _start_test_if_requested(
+                    connection, state_dir, last_seen_test_request_at, motor_running=active_test
+                )
+                if preempting is not None:
+                    active_test = preempting
+                else:
+                    active_test = _tick_test_sequence(connection, state_dir, active_test)
             else:
                 active_test = _tick_test_sequence(connection, state_dir, active_test)
 
@@ -321,10 +346,14 @@ def _handle_non_telemetry_line(
         if state_name == "ARMED":
             logger.info("Arduino state: ARMED")
             request = active_test.request
-            logger.info("Sending TEST:%d:%d", request.target_percent, request.duration_seconds)
-            connection.write(
-                f"TEST:{request.target_percent}:{request.duration_seconds}\n".encode("ascii")
-            )
+            if request.mode == MODE_RUN:
+                logger.info("Sending RUN:%d", request.target_percent)
+                connection.write(f"RUN:{request.target_percent}\n".encode("ascii"))
+            else:
+                logger.info("Sending TEST:%d:%d", request.target_percent, request.duration_seconds)
+                connection.write(
+                    f"TEST:{request.target_percent}:{request.duration_seconds}\n".encode("ascii")
+                )
             active_test.stage = "awaiting_running"
             active_test.deadline = time.time() + _TEST_CONFIRM_TIMEOUT_SECONDS
             # Same reasoning as the ARM transition above - prevents a
@@ -335,6 +364,8 @@ def _handle_non_telemetry_line(
         return _fail_test(state_dir, active_test, f"expected ARMED, Arduino reported {state_name}")
 
     if active_test.stage == "awaiting_running":
+        if state_name == "RUNNING" and active_test.request.mode == MODE_RUN:
+            return _confirm_continuous_run(state_dir, active_test)
         if state_name == "RUNNING":
             logger.info("Arduino state: RUNNING")
             active_test.stage = "awaiting_stopped"
@@ -350,6 +381,22 @@ def _handle_non_telemetry_line(
         if state_name == "SAFE":
             return _pass_test(state_dir, active_test)
         return active_test  # still running or an intermediate report - keep waiting for SAFE
+
+    if active_test.stage == _STAGE_RUNNING:
+        if state_name == "SAFE":
+            # Nobody asked to stop (a stop request replaces this sequence
+            # before its SAFE arrives): the Arduino stopped on its own -
+            # its watchdog, a reset, or a power glitch. Deliberately NOT
+            # restarted automatically: starting the motor is always a
+            # human decision (see pipeline.py's module docstring).
+            logger.warning(
+                "Continuous motor run at %d%% ended: Arduino reported SAFE without a stop "
+                "request (watchdog, reset, or power loss). Not restarting automatically - "
+                "run `jetstan-ev run-motor` again to resume.",
+                active_test.request.target_percent,
+            )
+            return None
+        return active_test  # STATE:RUNNING heartbeat replies - still running
 
     return active_test
 
@@ -398,7 +445,10 @@ def _classify_failure_reason(stage: str, detail: str) -> str:
 
 
 def _start_test_if_requested(
-    connection: SerialPort, state_dir: Path, last_seen_test_request_at: float
+    connection: SerialPort,
+    state_dir: Path,
+    last_seen_test_request_at: float,
+    motor_running: "_TestSequence | None" = None,
 ) -> tuple["_TestSequence | None", float]:
     request = read_pending_test_request(state_dir)
     if request is None or request.timestamp <= last_seen_test_request_at:
@@ -422,12 +472,43 @@ def _start_test_if_requested(
         clear_pending_test_request(state_dir)
         return None, request.timestamp
 
-    logger.info(
-        "Motor test requested: %d%% for %ds (request_id=%s)",
-        request.target_percent,
-        request.duration_seconds,
-        request.request_id,
-    )
+    if request.mode == MODE_STOP:
+        logger.info("Motor stop requested (request_id=%s) - sending STOP", request.request_id)
+        connection.write(b"STOP\n")
+        now = time.time()
+        sequence = _TestSequence(
+            request=request,
+            stage="awaiting_stopped",
+            deadline=now + _STOP_CONFIRM_MARGIN_SECONDS,
+            last_heartbeat=now,  # STOP's own SAFE reply is the confirmation - no STATUS needed yet
+        )
+        return sequence, request.timestamp
+
+    if motor_running is not None:
+        detail = (
+            f"motor is already running continuously at {motor_running.request.target_percent}% "
+            "- stop it first (jetstan-ev stop-motor)"
+        )
+        logger.warning("Rejecting %s request: %s", request.mode, detail)
+        _record_result(
+            state_dir, request, passed=False, final_state=_STAGE_RUNNING, detail=detail,
+            reason_code=FAILURE_MOTOR_BUSY,
+        )
+        return None, request.timestamp
+
+    if request.mode == MODE_RUN:
+        logger.info(
+            "Continuous motor run requested: %d%% (request_id=%s)",
+            request.target_percent,
+            request.request_id,
+        )
+    else:
+        logger.info(
+            "Motor test requested: %d%% for %ds (request_id=%s)",
+            request.target_percent,
+            request.duration_seconds,
+            request.request_id,
+        )
     logger.info("Request accepted - querying Arduino identity.")
     connection.write(b"PING\n")
     sequence = _TestSequence(
@@ -452,20 +533,70 @@ def _tick_test_sequence(
     return active_test
 
 
-def _pass_test(state_dir: Path, active_test: "_TestSequence") -> None:
-    logger.info("Arduino state: SAFE")
-    logger.info(
-        "Motor test completed: PASS (%d%% for %ds).",
-        active_test.request.target_percent,
-        active_test.request.duration_seconds,
-    )
+def _record_result(
+    state_dir: Path,
+    request: MotorTestRequest,
+    *,
+    passed: bool,
+    final_state: str,
+    detail: str,
+    reason_code: str | None = None,
+    firmware_version: str | None = None,
+    board: str | None = None,
+) -> None:
     write_test_result(
         state_dir,
-        request_timestamp=active_test.request.timestamp,
-        request_id=active_test.request.request_id,
+        request_timestamp=request.timestamp,
+        request_id=request.request_id,
+        passed=passed,
+        final_state=final_state,
+        detail=detail,
+        reason_code=reason_code,
+        firmware_version=firmware_version,
+        board=board,
+    )
+
+
+def _confirm_continuous_run(state_dir: Path, active_test: "_TestSequence") -> "_TestSequence":
+    """RUNNING confirmed for a MODE_RUN request: report success to the
+    CLI now (it's waiting), then stay in _STAGE_RUNNING - no deadline, the
+    loop keeps heartbeating until a stop request preempts it or the
+    Arduino reports SAFE on its own."""
+    percent = active_test.request.target_percent
+    logger.info("Arduino state: RUNNING - motor running continuously at %d%%.", percent)
+    _record_result(
+        state_dir,
+        active_test.request,
+        passed=True,
+        final_state="RUNNING",
+        detail=f"running continuously at {percent}%",
+        firmware_version=active_test.firmware_version,
+        board=active_test.board,
+    )
+    active_test.stage = _STAGE_RUNNING
+    active_test.deadline = math.inf
+    return active_test
+
+
+def _pass_test(state_dir: Path, active_test: "_TestSequence") -> None:
+    logger.info("Arduino state: SAFE")
+    request = active_test.request
+    if request.mode == MODE_STOP:
+        logger.info("Motor stopped (SAFE).")
+        detail = "motor stopped"
+    else:
+        logger.info(
+            "Motor test completed: PASS (%d%% for %ds).",
+            request.target_percent,
+            request.duration_seconds,
+        )
+        detail = "completed normally"
+    _record_result(
+        state_dir,
+        request,
         passed=True,
         final_state="SAFE",
-        detail="completed normally",
+        detail=detail,
         firmware_version=active_test.firmware_version,
         board=active_test.board,
     )
@@ -474,11 +605,10 @@ def _pass_test(state_dir: Path, active_test: "_TestSequence") -> None:
 
 def _fail_test(state_dir: Path, active_test: "_TestSequence", detail: str) -> None:
     reason_code = _classify_failure_reason(active_test.stage, detail)
-    logger.warning("Motor test FAILED: %s (%s)", detail, reason_code)
-    write_test_result(
+    logger.warning("Motor %s FAILED: %s (%s)", active_test.request.mode, detail, reason_code)
+    _record_result(
         state_dir,
-        request_timestamp=active_test.request.timestamp,
-        request_id=active_test.request.request_id,
+        active_test.request,
         passed=False,
         final_state=active_test.stage,
         detail=detail,

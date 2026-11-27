@@ -54,6 +54,13 @@
  *                                and only if 0 < percent <= MAX_TEST_PERCENT
  *                                and 0 < seconds <= MAX_TEST_DURATION_S -
  *                                otherwise ignored, state unchanged.
+ *     RUN:<percent>           -> STATE:RUNNING:<percent>, only while ARMED
+ *                                and only if 0 < percent <= MAX_RUN_PERCENT -
+ *                                otherwise ignored, state unchanged. Runs
+ *                                with no duration limit, but the
+ *                                HOST_TIMEOUT_MS watchdog below still
+ *                                applies: it keeps running only while the
+ *                                host keeps talking (STATUS heartbeats).
  *     STOP                    -> STATE:SAFE:0, from any state
  *
  *   Arduino -> Host:
@@ -139,12 +146,17 @@ int currentSpeedPercent = 0;
 // host-supplied value beyond them.
 const int MAX_TEST_PERCENT = 95;
 const int MAX_TEST_DURATION_S = 5;
+// Continuous RUN has no duration limit, so it gets its own, lower cap.
+const int MAX_RUN_PERCENT = 70;
 const unsigned long HOST_TIMEOUT_MS = 3000;
 
 unsigned long lastHostTrafficMillis = 0;
 unsigned long testEndMillis = 0;
+// true only while RUNNING from a RUN command (no duration expiry); a
+// bounded TEST run and every return to SAFE clear it.
+bool continuousRun = false;
 
-const char FIRMWARE_VERSION[] = "0.1.0";
+const char FIRMWARE_VERSION[] = "0.2.0";
 const char BOARD_NAME[] = "uno";
 
 // ---- DS18B20 temperature cache/validity (declared here, not next to
@@ -181,7 +193,7 @@ void loop() {
 
   // Duration expiry - unsigned-wraparound-safe comparison (millis()
   // wraps after ~49 days; this pattern is correct across that wrap).
-  if (safetyState == STATE_RUNNING && (long)(now - testEndMillis) >= 0) {
+  if (safetyState == STATE_RUNNING && !continuousRun && (long)(now - testEndMillis) >= 0) {
     enterSafe();
   }
 
@@ -219,6 +231,7 @@ void setMotorSpeedPercent(int percent) {
 
 void enterSafe() {
   safetyState = STATE_SAFE;
+  continuousRun = false;
   setMotorSpeedPercent(0);
   Serial.println("STATE:SAFE:0");
 }
@@ -230,7 +243,16 @@ void enterArmed() {
 
 void enterRunning(int percent, int durationSeconds) {
   safetyState = STATE_RUNNING;
+  continuousRun = false;
   testEndMillis = millis() + (unsigned long)durationSeconds * 1000UL;
+  setMotorSpeedPercent(percent);
+  Serial.print("STATE:RUNNING:");
+  Serial.println(percent);
+}
+
+void enterContinuousRun(int percent) {
+  safetyState = STATE_RUNNING;
+  continuousRun = true;
   setMotorSpeedPercent(percent);
   Serial.print("STATE:RUNNING:");
   Serial.println(percent);
@@ -298,6 +320,23 @@ void handleTestCommand(const char *args) {
   enterRunning((int)percent, (int)duration);
 }
 
+void handleRunCommand(const char *args) {
+  if (safetyState != STATE_ARMED) {
+    return;  // RUN is only ever valid from ARMED - reject, no state change
+  }
+
+  char *endPtr;
+  long percent = strtol(args, &endPtr, 10);
+  if (endPtr == args || *endPtr != '\0') {
+    return;  // no digits, or trailing garbage after the number - malformed
+  }
+  if (percent <= 0 || percent > MAX_RUN_PERCENT) {
+    return;  // out of the firmware-enforced bound - reject
+  }
+
+  enterContinuousRun((int)percent);
+}
+
 void handleCommandLine(const char *line) {
   // Any received line - valid or not - proves the host is still there;
   // see this file's own header comment on HOST_TIMEOUT_MS.
@@ -332,6 +371,10 @@ void handleCommandLine(const char *line) {
   }
   if (strncmp(line, "TEST:", 5) == 0) {
     handleTestCommand(line + 5);
+    return;
+  }
+  if (strncmp(line, "RUN:", 4) == 0) {
+    handleRunCommand(line + 4);
     return;
   }
   // Unrecognized command: ignored outright - never a fault, never a

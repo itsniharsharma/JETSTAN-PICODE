@@ -36,7 +36,7 @@ from software.sensors.motor_control import (
 )
 from software.sensors.telemetry_store import read_latest_telemetry
 from software.soc.api import router as soc_router
-from software.soc.exceptions import SOCError
+from software.soc.exceptions import InsufficientHistoryError, SOCError
 from software.soc.model import ONNXModel
 from software.soc.service import get_service
 from software.updater import current_version
@@ -109,6 +109,12 @@ def _update_soc_prediction(sample: SensorSample) -> None:
     """
     try:
         get_service().estimate_soc(sample.pack_voltage_v, sample.pack_current_a, sample.pack_temp_c)
+    except InsufficientHistoryError as exc:
+        # Expected, not a failure: the model needs a full window of
+        # samples (one per tick) before its first prediction, so every
+        # tick of the first ~minute after startup lands here. Logging a
+        # traceback for each one buried real errors in noise.
+        logger.debug("SOC model warming up: %s", exc)
     except SOCError:
         logger.exception("SOC prediction failed; retrying next tick.")
 
