@@ -5,6 +5,7 @@ and stays stopped after an operator stop."""
 
 from __future__ import annotations
 
+import threading
 import time
 
 import pytest
@@ -16,16 +17,22 @@ from testbench.scenarios import ReactiveSimulatedSerialPort, Scenario, _Stateful
 
 class _IdlePacedPort(ReactiveSimulatedSerialPort):
     """Pauses briefly when there's nothing to read, like a real port's read
-    timeout (so the loop doesn't spin), and can be shut down after a test
-    so its never-ending reader thread goes quiet."""
+    timeout (so the loop doesn't spin), and can be shut down after a test.
+
+    Shut down = the reader thread parks for good inside readline(): it
+    can't be stopped (serial_telemetry's loop runs forever by design, on a
+    daemon thread), so it must go *silent* - raising here instead would
+    make the reconnect loop log an ERROR every few seconds for the rest of
+    the test session, leaking into other tests' log assertions."""
 
     def __init__(self, scenario: Scenario) -> None:
         super().__init__(scenario)
         self.stopped = False
+        self._parked = threading.Event()  # never set
 
     def readline(self) -> bytes:
         if self.stopped:
-            raise RuntimeError("test finished")
+            self._parked.wait()
         line = super().readline()
         if not line:
             time.sleep(0.02)
