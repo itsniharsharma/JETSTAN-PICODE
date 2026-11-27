@@ -13,6 +13,7 @@ as JSON, which the dashboard polls.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from dataclasses import asdict, replace
@@ -27,12 +28,12 @@ from software.arduino_updates.config import ArduinoConfig
 from software.gen_sample.simulator import SensorSample, SensorSimulator
 from software.logic.calculations import BatteryState, process_sample
 from software.sensors.motor_control import (
-    MAX_SPEED_PERCENT,
-    MAX_TEST_DURATION_SECONDS,
-    MAX_TEST_TARGET_PERCENT,
-    MIN_SPEED_PERCENT,
-    MIN_TEST_TARGET_PERCENT,
-    write_test_request,
+    MAX_RUN_PERCENT,
+    max_rpm_from_env,
+    read_motor_state,
+    read_test_result,
+    write_run_request,
+    write_stop_request,
 )
 from software.sensors.telemetry_store import read_latest_telemetry
 from software.soc.api import router as soc_router
@@ -70,6 +71,7 @@ app.state.battery_state = BatteryState()
 app.state.latest_reading = None
 app.state.lock = threading.Lock()
 app.state.last_motor_speed_percent = None
+app.state.last_motor_request_id = None
 
 # Load the SOC model once, here at startup - never per-prediction. This
 # process has no lifespan hook of its own (unlike software/soc/api.py
@@ -119,19 +121,33 @@ def _update_soc_prediction(sample: SensorSample) -> None:
         logger.exception("SOC prediction failed; retrying next tick.")
 
 
-def _overlay_real_readings(sample: SensorSample) -> SensorSample:
-    """Replace simulated voltage/temperature with the real Arduino reading,
-    if one's been published recently to the shared state directory.
+_ENV_USE_ARDUINO_PACK_VOLTAGE = "DASHBOARD_USE_ARDUINO_PACK_VOLTAGE"
 
-    Falls back to the simulator's own values otherwise (no Arduino
-    connected, telemetry not enabled, or this dashboard simply running
-    on a dev machine with no hardware at all) - current/speed stay
-    simulated either way, this project's own choice for now.
+
+def _overlay_real_readings(sample: SensorSample) -> SensorSample:
+    """Replace simulated readings with the real Arduino ones - but only
+    where the real reading actually means what the simulated one does.
+
+    - Temperature: only when the Arduino flags it valid (``t_valid``). An
+      invalid reading is its firmware's untouched 25.0 default with no
+      sensor answering - never shown as a measurement.
+    - Pack voltage: only when DASHBOARD_USE_ARDUINO_PACK_VOLTAGE is set.
+      The Arduino's voltage input is a bench-level divider (0-25 V) unless
+      someone wires it to the traction pack; feeding that into a pack
+      model would make the SOC figure meaningless.
+
+    Falls back to the simulator's own values otherwise (no Arduino, stale
+    reading, or a dev machine with no hardware at all).
     """
     real = read_latest_telemetry(ArduinoConfig.from_env().state_dir)
     if real is None:
         return sample
-    return replace(sample, pack_voltage_v=real.pack_voltage_v, pack_temp_c=real.pack_temp_c)
+    updates: dict[str, float] = {}
+    if real.pack_temp_valid is True:
+        updates["pack_temp_c"] = real.pack_temp_c
+    if os.environ.get(_ENV_USE_ARDUINO_PACK_VOLTAGE, "").strip().lower() in {"1", "true", "yes", "on"}:
+        updates["pack_voltage_v"] = real.pack_voltage_v
+    return replace(sample, **updates) if updates else sample
 
 
 threading.Thread(target=_generate_forever, args=(app,), daemon=True).start()
@@ -175,71 +191,92 @@ def get_dashboard() -> str:
 
 
 class MotorSpeedRequest(BaseModel):
-    speed_percent: int = Field(..., ge=MIN_SPEED_PERCENT, le=MAX_SPEED_PERCENT)
+    speed_percent: int = Field(..., ge=0, le=MAX_RUN_PERCENT)
+
+
+# A RUNNING report older than this is not trusted: while the motor runs,
+# serial_telemetry.py heartbeats (and so refreshes the state) every ~1s.
+_MOTOR_STATE_STALE_SECONDS = 5.0
 
 
 @app.post("/motor/speed")
 def set_motor_speed(request: Request, body: MotorSpeedRequest) -> dict:
-    """Drive the Arduino's existing bounded ARM->TEST->SAFE sequence at the
-    requested speed - the same protocol ``jetstan-ev test-motor`` already
-    uses successfully (see ``serial_telemetry.py``). This dashboard used to
-    write a raw ``CMD:{"speed":N}`` line instead
-    (``motor_control.write_speed_command``), but ``motor_test.ino`` has no
-    handler for that command at all - it was silently ignored on every
-    single request, which is why the slider always reported "sent" while
-    the motor never moved. Reusing the bounded test sequence means every
-    request auto-stops on its own within ``MAX_TEST_DURATION_SECONDS``
-    (a firmware-enforced limit, not just a Python-side one); the
-    dashboard's own JS re-issues this call every few seconds to simulate a
-    continuous hold (see frontend/index.html) rather than asking firmware
-    for anything open-ended.
+    """Set the motor's continuous speed from the dashboard slider.
 
-    ``speed_percent == 0`` means "stop": no new test is requested, and
-    whatever's currently running expires on its own regardless, since
-    nothing here ever runs longer than the bounded test window.
+    ``speed_percent`` 1-100 asks jetstan-agent (the only process that
+    talks to the Arduino) for a continuous run at that duty cycle - a
+    speed change if it's already running, no stop in between; 0 asks it
+    to stop. This only records the request (``motor_control``'s shared
+    request file); the outcome - and the speed the Arduino actually
+    confirmed - comes back through GET /motor/speed.
     """
-    if body.speed_percent == 0:
-        request.app.state.last_motor_speed_percent = 0
-        return {"speed_percent": 0, "status": "stopping"}
-
-    target_percent = min(max(body.speed_percent, MIN_TEST_TARGET_PERCENT), MAX_TEST_TARGET_PERCENT)
+    state_dir = ArduinoConfig.from_env().state_dir
     try:
-        write_test_request(
-            ArduinoConfig.from_env().state_dir,
-            target_percent=target_percent,
-            duration_seconds=MAX_TEST_DURATION_SECONDS,
-        )
+        if body.speed_percent == 0:
+            motor_request = write_stop_request(state_dir)
+        else:
+            motor_request = write_run_request(state_dir, body.speed_percent)
     except OSError as exc:
-        # Most likely cause: this process isn't running as (or in the
-        # group of) the state directory's owner. jetstan-agent.service
-        # runs as the unprivileged `jetstan` account, and systemd's
-        # StateDirectory= makes /var/lib/jetstan writable by that account
-        # specifically - a dashboard started manually as a different user
-        # (e.g. `pi`) can fail to write here even though the request
-        # itself was perfectly valid. Surfaced explicitly rather than
-        # left as an opaque 500 with no clue what actually happened.
-        logger.error("Failed to write motor test request: %s", exc)
+        logger.error("Failed to write motor request: %s", exc)
         raise HTTPException(
             status_code=500,
             detail=(
-                f"Could not write the command file ({exc}). This usually means "
-                "this dashboard process doesn't have write access to the Arduino "
-                "state directory - check it's running as (or in the group of) "
-                "the account that owns it."
+                f"Could not write the motor request ({exc}). The dashboard needs write "
+                f"access to {state_dir}, shared with jetstan-agent - the container is "
+                "started that way by jetstan-agent 0.2.25 or later."
             ),
         ) from exc
-    request.app.state.last_motor_speed_percent = target_percent
-    return {"speed_percent": target_percent, "status": "requested"}
+    request.app.state.last_motor_speed_percent = body.speed_percent
+    request.app.state.last_motor_request_id = motor_request.request_id
+    return {"requested_percent": body.speed_percent, "status": "requested"}
 
 
 @app.get("/motor/speed")
 def get_motor_speed(request: Request) -> dict:
-    """The last speed requested from this dashboard session - lets a
-    freshly loaded page sync its slider instead of guessing.
+    """The motor's confirmed state, as last reported by the Arduino itself,
+    plus the outcome of this dashboard's latest request.
 
-    In-memory only, not read back from the request state file: the
-    bounded test request this now drives is itself short-lived and
-    self-expiring, so there's no meaningful "current" value left on disk
-    to recover once this process has restarted anyway.
+    ``speed_percent``/``rpm`` are what the Arduino confirmed, not what was
+    requested; ``rpm`` is ``speed_percent`` of ``max_rpm`` (MOTOR_MAX_RPM)
+    - PWM duty, not a measured speed (there is no encoder). A RUNNING
+    report that has gone stale (heartbeats stopped) is reported as
+    ``unknown`` rather than trusted.
     """
-    return {"speed_percent": request.app.state.last_motor_speed_percent}
+    max_rpm = max_rpm_from_env()
+    state_dir = ArduinoConfig.from_env().state_dir
+    reported = read_motor_state(state_dir)
+
+    state, percent = "unknown", None
+    if reported is not None:
+        stale = time.time() - reported["timestamp"] > _MOTOR_STATE_STALE_SECONDS
+        if reported["state"] == "RUNNING" and stale:
+            state = "unknown"
+        else:
+            state = reported["state"]
+            percent = reported["percent"] if state == "RUNNING" else 0
+
+    last_result = None
+    request_id = request.app.state.last_motor_request_id
+    if request_id is not None:
+        result = read_test_result(state_dir)
+        if result is not None and result.get("request_id") == request_id:
+            completed_at = result.get("completed_at")
+            last_result = {
+                "passed": result.get("passed"),
+                "detail": result.get("detail"),
+                "reason_code": result.get("reason_code"),
+                # Server-side age: the browser's clock may not match the Pi's.
+                "age_seconds": (
+                    round(time.time() - float(completed_at), 1) if completed_at is not None else None
+                ),
+            }
+
+    return {
+        "state": state,
+        "speed_percent": percent,
+        "rpm": round(percent * max_rpm / 100) if percent is not None else None,
+        "max_rpm": max_rpm,
+        "max_percent": MAX_RUN_PERCENT,
+        "requested_percent": request.app.state.last_motor_speed_percent,
+        "last_result": last_result,
+    }

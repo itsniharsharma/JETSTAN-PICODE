@@ -261,13 +261,13 @@ def motor_test_test_command_rejected() -> Scenario:
 
 class _StatefulArduino:
     """Mirrors motor_test.ino's SAFE/ARMED/RUNNING state machine closely
-    enough for the continuous-run handshake: ARM only from SAFE, RUN only
-    from ARMED and only up to MAX_RUN_PERCENT, STOP from anywhere, and
-    STATUS reporting the current state. ``trip_after_running`` simulates
-    the firmware stopping on its own (watchdog/reset) right after the run
-    starts."""
+    enough for the continuous-run handshake: ARM only from SAFE, RUN from
+    ARMED (or while already running - a speed change) and only up to
+    MAX_RUN_PERCENT, STOP from anywhere, and STATUS reporting the current
+    state. ``trip_after_running`` simulates the firmware stopping on its
+    own (watchdog/reset) right after the run starts."""
 
-    MAX_RUN_PERCENT = 70
+    MAX_RUN_PERCENT = 100
 
     def __init__(self, *, trip_after_running: bool = False) -> None:
         self.state, self.percent = "SAFE", 0
@@ -286,7 +286,7 @@ class _StatefulArduino:
             percent = int(written[len(b"RUN:"):].strip())
         except ValueError:
             return []  # malformed - ignored, like the firmware
-        if self.state == "ARMED" and 0 < percent <= self.MAX_RUN_PERCENT:
+        if self.state in ("ARMED", "RUNNING") and 0 < percent <= self.MAX_RUN_PERCENT:
             self.state, self.percent = "RUNNING", percent
             return self._report()
         return []  # rejected - ignored, state unchanged

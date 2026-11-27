@@ -194,6 +194,24 @@ def test_successful_deployment_starts_the_deterministic_container_name(mocker) -
     assert run_calls[0][run_calls[0].index("--name") + 1] == "jetstan-edge"
 
 
+def test_container_shares_the_agent_state_dir_as_the_agent_user(mocker) -> None:
+    """The dashboard in the container reaches the Arduino only through the
+    agent's state directory - it must be mounted, and the container must
+    run as the agent's own uid:gid so both sides can read and write it."""
+    fake = _FakeDocker()
+    _install_fake_docker(mocker, fake)
+    _healthy(mocker)
+    mocker.patch.object(docker_updater.os, "getuid", create=True, return_value=999)
+    mocker.patch.object(docker_updater.os, "getgid", create=True, return_value=983)
+
+    docker_updater.apply_deployment(image=_FULL_IMAGE, version=_VERSION, digest=_DIGEST)
+
+    run_call = next(c for c in fake.calls if c[0] == "run")
+    assert run_call[run_call.index("-v") + 1] == "/var/lib/jetstan:/var/lib/jetstan"
+    assert run_call[run_call.index("--user") + 1] == "999:983"
+    assert run_call[-1] == _DIGEST_REF  # the image stays the final argument
+
+
 def test_health_success_marks_state_active(mocker) -> None:
     fake = _FakeDocker()
     _install_fake_docker(mocker, fake)

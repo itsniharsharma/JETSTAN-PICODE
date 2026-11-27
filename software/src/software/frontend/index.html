@@ -143,6 +143,8 @@
   }
   .gauge .speed { font-size: 48px; font-weight: 800; line-height: 1; }
   .gauge .speed-unit { color: var(--muted); font-size: 13px; margin-top: 2px; font-weight: 600; }
+  .gauge .speed-max { color: var(--muted); font-size: 10px; margin-top: 2px; letter-spacing: 0.04em; opacity: 0.8; }
+  .metric-note { color: var(--muted); font-size: 10px; margin-top: 6px; min-height: 12px; letter-spacing: 0.02em; }
   .center .range-block { width: 160px; text-align: center; }
 
   .speed-control { width: 200px; text-align: center; }
@@ -160,6 +162,12 @@
     color: var(--muted);
     font-weight: 500;
     margin-left: 2px;
+  }
+  .speed-control .slider-rpm {
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 600;
+    margin-left: 8px;
   }
 
   /* --- bottom nav --- */
@@ -225,26 +233,24 @@
 
     <div class="main">
       <div class="col">
-        <div class="metric">
+        <div class="metric" title="State of charge, from the SOC model (software/soc/)">
           <div class="label">
             <svg class="icon" viewBox="0 0 24 24" style="width:13px;height:13px"><rect x="2" y="7" width="18" height="10" rx="2"/><path d="M22 10v4"/></svg>
             Battery
           </div>
           <div class="value"><span id="soc">--</span><span class="unit">%</span></div>
           <div class="bar"><div class="bar-fill" id="soc-bar" style="width:0%"></div></div>
+          <div class="metric-note" id="soc-note"></div>
         </div>
-        <div class="metric">
+        <div class="metric" title="State of health - from the SOH model when it's available, otherwise the cycle-based estimate">
           <div class="label">Battery Health</div>
           <div class="value"><span id="soh">--</span><span class="unit">%</span></div>
           <div class="bar"><div class="bar-fill" id="soh-bar" style="width:0%"></div></div>
+          <div class="metric-note" id="soh-note"></div>
         </div>
         <div class="metric">
           <div class="label">Temp</div>
           <div class="value"><span id="pack-temp">--</span><span class="unit">&deg;C</span></div>
-        </div>
-        <div class="metric">
-          <div class="label">Voltage</div>
-          <div class="value"><span id="pack-voltage">--</span><span class="unit">V</span></div>
         </div>
       </div>
 
@@ -258,8 +264,9 @@
                     stroke-linecap="round" stroke-dasharray="515.2" stroke-dashoffset="515.2"/>
           </svg>
           <div class="readout">
-            <div class="speed" id="speed">--</div>
-            <div class="speed-unit">km/h</div>
+            <div class="speed" id="rpm">--</div>
+            <div class="speed-unit">rpm</div>
+            <div class="speed-max">of <span id="max-rpm">3350</span></div>
           </div>
         </div>
         <div class="range-block metric">
@@ -269,8 +276,11 @@
         </div>
         <div class="speed-control metric">
           <div class="label" style="justify-content:center">Motor Speed</div>
-          <input type="range" id="motor-speed-slider" min="0" max="95" value="20">
-          <div class="slider-value"><span id="motor-speed-value">20</span><span class="unit">%</span></div>
+          <input type="range" id="motor-speed-slider" min="0" max="100" step="1" value="0">
+          <div class="slider-value">
+            <span id="motor-speed-value">0</span><span class="unit">%</span>
+            <span class="slider-rpm">&asymp; <span id="motor-speed-rpm">0</span> rpm</span>
+          </div>
           <div class="status" id="motor-speed-status" style="margin-top:4px"></div>
         </div>
       </div>
@@ -288,16 +298,6 @@
         <div class="metric">
           <div class="label" style="justify-content:flex-end">ODO</div>
           <div class="value"><span id="odo">--</span><span class="unit">km</span></div>
-        </div>
-        <div class="metric" title="From software/soc/ - the trained ONNX model, not the Coulomb-counting Battery figure above">
-          <div class="label" style="justify-content:flex-end">SOC</div>
-          <div class="value"><span id="ai-soc">--</span><span class="unit">%</span></div>
-          <div class="status" id="ai-soc-status" style="text-align:right;margin-top:2px"></div>
-        </div>
-        <div class="metric" title="From software/soh/ - the CNN+LSTM cycle model, not the placeholder Battery Health figure above. Only present when running via tests/run_local_dashboard.py.">
-          <div class="label" style="justify-content:flex-end">SOH</div>
-          <div class="value"><span id="ai-soh">--</span><span class="unit">%</span></div>
-          <div class="status" id="ai-soh-status" style="text-align:right;margin-top:2px"></div>
         </div>
       </div>
     </div>
@@ -317,12 +317,29 @@
 <script>
   const POLL_INTERVAL_MS = 1000;
   const STALE_AFTER_MS = 5000;
-  const MAX_SPEED_KPH = 120;
   const GAUGE_CIRCUMFERENCE = 515.2; // 2 * pi * r(82)
+  // After the slider is released, the gauge shows the requested speed for
+  // up to this long, then trusts the motor's confirmed state again (a
+  // speed change is normally confirmed within ~1-2s).
+  const COMMAND_SETTLE_MS = 4000;
+  // A failed motor command is shown for this long after it happened.
+  const ERROR_VISIBLE_S = 8;
+  // /soh only exists where the SOH model is installed; after a miss, look
+  // again only occasionally instead of every second.
+  const SOH_MODEL_RECHECK_MS = 60000;
+
   let lastUpdate = 0;
+  let maxRpm = 3350;        // replaced by the server's MOTOR_MAX_RPM on the first motor poll
+  let telemetrySoh = null;  // cycle-based SOH estimate - Battery Health's fallback
+  let sohModelAvailable = true;
+  let sohModelCheckedAt = 0;
 
   function setText(id, value) {
     document.getElementById(id).textContent = value;
+  }
+
+  function clampPercent(value) {
+    return Math.max(0, Math.min(100, value));
   }
 
   function updateClock() {
@@ -357,9 +374,24 @@
     }
   }
 
+  // The gauge is motor speed: a full circle is maxRpm (100% duty), and it
+  // fills to the same fraction as the given duty-cycle percent. null means
+  // the motor state is unknown (no link to the Arduino) - shown as "--".
+  function setGauge(percent) {
+    const ring = document.getElementById("speed-ring");
+    if (percent === null) {
+      setText("rpm", "--");
+      ring.style.strokeDashoffset = GAUGE_CIRCUMFERENCE;
+      return;
+    }
+    const fraction = clampPercent(percent) / 100;
+    setText("rpm", Math.round(fraction * maxRpm));
+    ring.style.strokeDashoffset = GAUGE_CIRCUMFERENCE * (1 - fraction);
+  }
+
   // Each field group updates independently: one missing/unexpected field
   // (e.g. a server mid-restart on a slightly older version) must not stop
-  // every other field - including the gauge - from updating too.
+  // every other field from updating too.
   function safeUpdate(fn) {
     try {
       fn();
@@ -374,23 +406,7 @@
       const data = await response.json();
       if (Object.keys(data).length === 0) return;
 
-      safeUpdate(() => {
-        setText("soc", data.soc_percent.toFixed(0));
-        setText("mini-battery", data.soc_percent.toFixed(0) + "%");
-        document.getElementById("soc-bar").style.width = data.soc_percent + "%";
-      });
-      safeUpdate(() => {
-        setText("soh", data.soh_percent.toFixed(0));
-        document.getElementById("soh-bar").style.width = data.soh_percent + "%";
-      });
       safeUpdate(() => setText("pack-temp", data.pack_temp_c.toFixed(0)));
-      safeUpdate(() => setText("pack-voltage", data.pack_voltage_v.toFixed(1)));
-      safeUpdate(() => {
-        setText("speed", data.speed_kph.toFixed(0));
-        const speedFraction = Math.min(1, data.speed_kph / MAX_SPEED_KPH);
-        document.getElementById("speed-ring").style.strokeDashoffset =
-          GAUGE_CIRCUMFERENCE * (1 - speedFraction);
-      });
       safeUpdate(() => {
         const rangePct = Math.min(100, (data.range_km / 120) * 100);
         setText("range", data.range_km.toFixed(0));
@@ -401,6 +417,7 @@
       safeUpdate(() => setText("rul", Math.round(data.rul_months)));
       safeUpdate(() => setText("odo", data.odometer_km.toFixed(0)));
       safeUpdate(() => setText("mode", data.drive_mode));
+      if (typeof data.soh_percent === "number") telemetrySoh = data.soh_percent;
 
       lastUpdate = Date.now();
       const status = document.getElementById("status");
@@ -421,135 +438,173 @@
     }
   }, POLL_INTERVAL_MS);
 
-  // AI SOC: same-origin now that software/soc/'s router is mounted into
-  // this app (see software/test/server.py) - a separate, independently
-  // updating tile, not merged into the poll() above, since it comes from
-  // a genuinely different backend call (/soc, not /telemetry).
-  async function pollAiSoc() {
-    const statusEl = document.getElementById("ai-soc-status");
+  // Battery % is the SOC model's state of charge (software/soc/), also
+  // shown in the top bar.
+  async function pollSoc() {
     try {
       const response = await fetch("/soc");
-      const data = await response.json();
-      if (!data || Object.keys(data).length === 0) {
-        setText("ai-soc-status", "awaiting data");
+      const data = response.ok ? await response.json() : null;
+      if (!data || typeof data.soc !== "number") {
+        setText("soc-note", "SOC model warming up");
         return;
       }
-      safeUpdate(() => setText("ai-soc", data.soc.toFixed(1)));
-      safeUpdate(() => setText("ai-soc-status", data.latency_ms.toFixed(1) + "ms"));
+      setText("soc", data.soc.toFixed(1));
+      setText("mini-battery", Math.round(data.soc) + "%");
+      document.getElementById("soc-bar").style.width = clampPercent(data.soc) + "%";
+      setText("soc-note", "");
     } catch (err) {
-      setText("ai-soc-status", "unreachable");
+      setText("soc-note", "SOC unavailable");
     }
   }
 
-  // AI SOH: same shape as pollAiSoc() above, but /soh only exists when
-  // this dashboard was started via tests/run_local_dashboard.py (see
-  // that file's docstring) - a plain `uvicorn software.test.server:app`
-  // run has no /soh route at all, which is exactly why this reports
-  // "unreachable" rather than erroring: a 404 is handled the same as any
-  // other fetch failure below, not a special case.
-  async function pollAiSoh() {
-    try {
-      const response = await fetch("/soh");
-      const data = await response.json();
-      if (!data || Object.keys(data).length === 0) {
-        setText("ai-soh-status", "awaiting data");
-        return;
+  // Battery Health is state of health: the SOH model's figure (/soh) where
+  // that model is installed, otherwise the cycle-based estimate from
+  // /telemetry - labelled as such, never passed off as the model's.
+  async function pollSoh() {
+    let model = null;
+    const recheckDue = Date.now() - sohModelCheckedAt > SOH_MODEL_RECHECK_MS;
+    if (sohModelAvailable || recheckDue) {
+      sohModelCheckedAt = Date.now();
+      try {
+        const response = await fetch("/soh");
+        const data = response.ok ? await response.json() : null;
+        model = data && typeof data.soh === "number" ? data : null;
+        sohModelAvailable = response.ok;
+      } catch (err) {
+        sohModelAvailable = false;
       }
-      safeUpdate(() => setText("ai-soh", data.soh.toFixed(1)));
-      safeUpdate(() => {
-        const note = data.is_calibrated ? data.latency_ms.toFixed(1) + "ms" : "uncalibrated";
-        setText("ai-soh-status", note);
-      });
-    } catch (err) {
-      setText("ai-soh-status", "unreachable");
     }
+
+    let value = null;
+    let note = "";
+    if (model) {
+      value = model.soh;
+      note = model.is_calibrated ? "" : "uncalibrated";
+    } else if (typeof telemetrySoh === "number") {
+      value = telemetrySoh;
+      note = "estimated";
+    }
+    if (value === null) return;
+    setText("soh", value.toFixed(1));
+    document.getElementById("soh-bar").style.width = clampPercent(value) + "%";
+    setText("soh-note", note);
   }
 
-  // Motor speed slider: local input events update the number instantly;
-  // only "change" (drag released / arrow-key committed) POSTs immediately.
-  // The backend now drives the same bounded ARM->TEST->SAFE sequence
-  // jetstan-ev test-motor uses (see software/test/server.py) - firmware
-  // always auto-stops each request on its own within a few seconds, so
-  // RENEWAL_INTERVAL_MS re-sends the slider's current value periodically
-  // while held, well before that window closes, to make "holding" the
-  // slider feel continuous without ever asking firmware for anything
-  // open-ended.
-  async function initMotorSpeed() {
+  // Motor speed slider: dragging moves the number and the gauge instantly;
+  // releasing it asks jetstan-agent for a continuous run at that speed (0 =
+  // stop). From then on, the gauge and slider follow the speed the Arduino
+  // itself confirms (GET /motor/speed), so they always show what the motor
+  // is really doing - including after auto-run, a stop, or a drop-out.
+  function initMotorControl() {
     const slider = document.getElementById("motor-speed-slider");
     const valueLabel = document.getElementById("motor-speed-value");
+    const rpmLabel = document.getElementById("motor-speed-rpm");
     const statusLabel = document.getElementById("motor-speed-status");
-    const RENEWAL_INTERVAL_MS = 3000;
-    let statusResetTimer = null;
-    let renewalTimer = null;
+    let interacting = false;
+    let pendingUntil = 0;
+    let pendingPercent = null;
 
-    try {
-      const response = await fetch("/motor/speed");
-      const data = await response.json();
-      if (data.speed_percent !== null && data.speed_percent !== undefined) {
-        slider.value = data.speed_percent;
-        valueLabel.textContent = data.speed_percent;
-      }
-    } catch (err) {
-      // no prior command yet (or server unreachable) - keep the default
+    function showSliderValue(percent) {
+      valueLabel.textContent = percent;
+      rpmLabel.textContent = Math.round((percent / 100) * maxRpm);
     }
 
-    function showMotorStatus(text, isError) {
+    function showStatus(text, kind) {
       statusLabel.textContent = text;
-      statusLabel.className = isError ? "status stale" : "status live";
-      clearTimeout(statusResetTimer);
-      statusResetTimer = setTimeout(() => {
-        statusLabel.textContent = "";
-      }, 4000);
+      statusLabel.className = "status" + (kind ? " " + kind : "");
     }
 
-    async function sendCurrentSpeed() {
-      const speedPercent = Number(slider.value);
+    slider.addEventListener("input", () => {
+      interacting = true;
+      const percent = Number(slider.value);
+      showSliderValue(percent);
+      setGauge(percent);
+    });
+
+    slider.addEventListener("change", async () => {
+      interacting = false;
+      const percent = Number(slider.value);
+      pendingPercent = percent;
+      pendingUntil = Date.now() + COMMAND_SETTLE_MS;
+      showStatus(percent === 0 ? "stopping..." : "setting " + percent + "%...", "");
       try {
         const response = await fetch("/motor/speed", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ speed_percent: speedPercent }),
+          body: JSON.stringify({ speed_percent: percent }),
         });
         if (!response.ok) {
           const body = await response.json().catch(() => ({}));
-          showMotorStatus(body.detail || `command failed (${response.status})`, true);
-          return;
+          pendingUntil = 0;
+          showStatus(body.detail || "command failed (" + response.status + ")", "stale");
         }
-        showMotorStatus(speedPercent === 0 ? "stopped" : "running", false);
       } catch (err) {
-        showMotorStatus("connection error", true);
+        pendingUntil = 0;
+        showStatus("connection error", "stale");
+      }
+    });
+
+    async function pollMotor() {
+      let data;
+      try {
+        const response = await fetch("/motor/speed");
+        data = await response.json();
+      } catch (err) {
+        if (!interacting) showStatus("dashboard unreachable", "stale");
+        return;
+      }
+
+      if (typeof data.max_rpm === "number" && data.max_rpm > 0 && data.max_rpm !== maxRpm) {
+        maxRpm = data.max_rpm;
+        setText("max-rpm", maxRpm);
+      }
+      if (typeof data.max_percent === "number") slider.max = data.max_percent;
+
+      const confirmed = data.state === "RUNNING" ? data.speed_percent
+        : (data.state === "SAFE" || data.state === "ARMED") ? 0
+        : null;
+      const result = data.last_result;
+      const failed = Boolean(result && result.passed === false && result.age_seconds < ERROR_VISIBLE_S);
+      if (confirmed !== null && confirmed === pendingPercent) pendingUntil = 0;  // confirmed early
+      const pending = Date.now() < pendingUntil && !failed;
+
+      if (interacting) return;  // never fight the user's hand on the slider
+      if (pending) {
+        setGauge(pendingPercent);
+        return;
+      }
+
+      setGauge(confirmed);
+      if (confirmed !== null) {
+        slider.value = confirmed;
+        showSliderValue(confirmed);
+      }
+      if (failed) {
+        showStatus(result.detail || "motor command failed", "stale");
+      } else if (data.state === "RUNNING") {
+        showStatus("running · " + confirmed + "%", "live");
+      } else if (data.state === "SAFE" || data.state === "ARMED") {
+        showStatus("stopped", "");
+      } else {
+        showStatus("waiting for motor link", "");
       }
     }
 
-    function syncRenewal() {
-      clearInterval(renewalTimer);
-      renewalTimer = Number(slider.value) > 0 ? setInterval(sendCurrentSpeed, RENEWAL_INTERVAL_MS) : null;
-    }
-
-    slider.addEventListener("input", () => {
-      valueLabel.textContent = slider.value;
-    });
-
-    slider.addEventListener("change", async () => {
-      await sendCurrentSpeed();
-      syncRenewal();
-    });
-
-    window.addEventListener("beforeunload", () => {
-      clearInterval(renewalTimer);
-    });
+    pollMotor();
+    setInterval(pollMotor, POLL_INTERVAL_MS);
   }
 
   buildGaugeTicks();
+  setGauge(null);
   updateClock();
   setInterval(updateClock, 1000);
   poll();
   setInterval(poll, POLL_INTERVAL_MS);
-  initMotorSpeed();
-  pollAiSoc();
-  setInterval(pollAiSoc, POLL_INTERVAL_MS);
-  pollAiSoh();
-  setInterval(pollAiSoh, POLL_INTERVAL_MS);
+  pollSoc();
+  setInterval(pollSoc, POLL_INTERVAL_MS);
+  pollSoh();
+  setInterval(pollSoh, POLL_INTERVAL_MS);
+  initMotorControl();
 </script>
 </body>
 </html>

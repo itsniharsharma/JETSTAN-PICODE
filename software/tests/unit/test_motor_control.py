@@ -133,7 +133,7 @@ def test_run_request_defaults_to_70_percent_and_round_trips(tmp_path) -> None:
     assert read_back.request_id == request.request_id
 
 
-@pytest.mark.parametrize("percent", [0, 71, -5])
+@pytest.mark.parametrize("percent", [0, 101, -5])
 def test_run_request_rejects_out_of_range(tmp_path, percent: int) -> None:
     with pytest.raises(ValueError, match="between"):
         motor_control.write_run_request(tmp_path, percent)

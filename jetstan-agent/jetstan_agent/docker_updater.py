@@ -339,6 +339,27 @@ def _start(name: str) -> None:
         logger.error("docker start %s failed: %s", name, result.stderr.strip())
 
 
+def _shared_state_args() -> list[str]:
+    """Share this agent's state directory with the container, as this
+    agent's own user.
+
+    The dashboard inside the container talks to the Arduino only through
+    files in that directory (motor requests/results/state, live sensor
+    readings) - jetstan-agent's serial link is the only thing that ever
+    touches the port. Running the container as the same uid:gid means
+    files written on either side are readable and writable by the other;
+    the image's own user (uid 1000) would otherwise get "Permission
+    denied" on a directory owned by the agent's account.
+    """
+    state_dir = _STATE_DIR.as_posix()
+    args = ["-v", f"{state_dir}:{state_dir}"]
+    getuid = getattr(os, "getuid", None)  # absent on Windows (dev/test machines)
+    getgid = getattr(os, "getgid", None)
+    if getuid is not None and getgid is not None:
+        args += ["--user", f"{getuid()}:{getgid()}"]
+    return args
+
+
 def _run_new_container(digest_ref: str) -> None:
     result = _docker(
         "run",
@@ -349,6 +370,7 @@ def _run_new_container(digest_ref: str) -> None:
         "unless-stopped",
         "-p",
         f"{_HEALTH_CHECK_PORT}:{_HEALTH_CHECK_PORT}",
+        *_shared_state_args(),
         digest_ref,
         timeout=_RUN_TIMEOUT_SECONDS,
     )

@@ -47,6 +47,7 @@ from software.sensors.motor_control import (
     clear_pending_test_request,
     read_pending_command,
     read_pending_test_request,
+    write_motor_state,
     write_test_result,
 )
 
@@ -206,9 +207,12 @@ def _read_and_publish_forever(
     last_forwarded_command_at = 0.0
     last_seen_test_request_at = 0.0
     active_test: _TestSequence | None = None
-    # Auto-run bookkeeping (unused unless auto_run_percent is set).
+    # Auto-run bookkeeping (unused unless auto_run_percent is set). The
+    # target follows the operator: after a dashboard/CLI speed change, a
+    # drop-out brings the motor back at that speed, not the boot default.
     operator_stopped = False
     next_auto_run_at = time.time() + _AUTO_RUN_INITIAL_DELAY_SECONDS
+    run_target = auto_run_percent
 
     _invalidate_pre_existing_test_request(state_dir)
 
@@ -221,6 +225,7 @@ def _read_and_publish_forever(
                 if reading is not None:
                     atomic_write(target_path, json.dumps(reading))
                 else:
+                    _publish_motor_state(state_dir, raw_line)
                     active_test = _handle_non_telemetry_line(
                         connection, state_dir, active_test, raw_line
                     )
@@ -238,9 +243,10 @@ def _read_and_publish_forever(
                     connection, state_dir, last_seen_test_request_at
                 )
                 operator_stopped = _operator_intent(active_test, operator_stopped)
+                run_target = _run_target(active_test, run_target)
             elif active_test.stage == _STAGE_RUNNING:
-                # Continuous run: a new request is still picked up (only a
-                # stop is accepted - see _start_test_if_requested), and the
+                # Continuous run: a new request is still picked up (a stop,
+                # or a speed change - see _start_test_if_requested), and the
                 # heartbeat keeps going otherwise.
                 preempting, last_seen_test_request_at = _start_test_if_requested(
                     connection, state_dir, last_seen_test_request_at, motor_running=active_test
@@ -248,20 +254,21 @@ def _read_and_publish_forever(
                 if preempting is not None:
                     active_test = preempting
                     operator_stopped = _operator_intent(active_test, operator_stopped)
+                    run_target = _run_target(active_test, run_target)
                 else:
                     active_test = _tick_test_sequence(connection, state_dir, active_test)
             else:
                 active_test = _tick_test_sequence(connection, state_dir, active_test)
 
-            if auto_run_percent is not None and active_test is None:
+            if run_target is not None and auto_run_percent is not None and active_test is None:
                 now = time.time()
                 if had_sequence:
                     # A sequence just ended (stopped, failed, or the Arduino
                     # dropped to SAFE) - back off before trying again.
                     next_auto_run_at = max(next_auto_run_at, now + _AUTO_RUN_RETRY_SECONDS)
                 elif not operator_stopped and now >= next_auto_run_at:
-                    logger.info("Motor auto-run: starting continuous run at %d%%.", auto_run_percent)
-                    active_test = _begin_sequence(connection, _auto_run_request(auto_run_percent))
+                    logger.info("Motor auto-run: starting continuous run at %d%%.", run_target)
+                    active_test = _begin_sequence(connection, _auto_run_request(run_target))
                     next_auto_run_at = now + _AUTO_RUN_RETRY_SECONDS
 
 
@@ -379,7 +386,7 @@ def _handle_non_telemetry_line(
     state = _parse_state_line(text)
     if state is None:
         return active_test  # unrelated line (or noise) - keep waiting
-    state_name, _percent = state
+    state_name, reported_percent = state
 
     if active_test.stage == "awaiting_armed":
         if state_name == "ARMED":
@@ -404,7 +411,12 @@ def _handle_non_telemetry_line(
 
     if active_test.stage == "awaiting_running":
         if state_name == "RUNNING" and active_test.request.mode == MODE_RUN:
-            return _confirm_continuous_run(state_dir, active_test)
+            if reported_percent != active_test.request.target_percent:
+                # A heartbeat reply sent before a speed change - keep
+                # waiting for the new speed. (If the firmware never takes
+                # it, this stage times out like any other.)
+                return active_test
+            return _confirm_continuous_run(state_dir, active_test, reported_percent)
         if state_name == "RUNNING":
             logger.info("Arduino state: RUNNING")
             active_test.stage = "awaiting_stopped"
@@ -522,6 +534,28 @@ def _start_test_if_requested(
         )
         return sequence, request.timestamp
 
+    if motor_running is not None and request.mode == MODE_RUN:
+        # Speed change on an already-running continuous run: straight to
+        # RUN:<pct> (motor_test.ino accepts it while running continuously)
+        # - no PING/ARM, and no stop in between.
+        logger.info(
+            "Changing continuous run speed: %d%% -> %d%% (request_id=%s)",
+            motor_running.request.target_percent,
+            request.target_percent,
+            request.request_id,
+        )
+        connection.write(f"RUN:{request.target_percent}\n".encode("ascii"))
+        now = time.time()
+        sequence = _TestSequence(
+            request=request,
+            stage="awaiting_running",
+            deadline=now + _TEST_CONFIRM_TIMEOUT_SECONDS,
+            last_heartbeat=now,
+            firmware_version=motor_running.firmware_version,
+            board=motor_running.board,
+        )
+        return sequence, request.timestamp
+
     if motor_running is not None:
         detail = (
             f"motor is already running continuously at {motor_running.request.target_percent}% "
@@ -574,6 +608,25 @@ def _auto_run_request(percent: int) -> MotorTestRequest:
     )
 
 
+def _publish_motor_state(state_dir: Path, raw_line: bytes) -> None:
+    """Record any STATE:<name>:<percent> line the Arduino sends - the
+    dashboard's confirmed motor state (see motor_control.read_motor_state)."""
+    try:
+        state = _parse_state_line(raw_line.decode("utf-8", errors="ignore").strip())
+    except Exception:  # noqa: BLE001
+        return
+    if state is not None:
+        write_motor_state(state_dir, state[0], state[1])
+
+
+def _run_target(sequence: "_TestSequence | None", current: int | None) -> int | None:
+    """The speed auto-run brings the motor back at: the latest requested
+    continuous-run speed, once there is one."""
+    if sequence is not None and sequence.request.mode == MODE_RUN:
+        return sequence.request.target_percent
+    return current
+
+
 def _operator_intent(sequence: "_TestSequence | None", operator_stopped: bool) -> bool:
     """A stop request pauses auto-run for the rest of this process; an
     explicit run request resumes it. Anything else leaves it unchanged."""
@@ -624,12 +677,16 @@ def _record_result(
     )
 
 
-def _confirm_continuous_run(state_dir: Path, active_test: "_TestSequence") -> "_TestSequence":
+def _confirm_continuous_run(
+    state_dir: Path, active_test: "_TestSequence", reported_percent: int
+) -> "_TestSequence":
     """RUNNING confirmed for a MODE_RUN request: report success to the
-    CLI now (it's waiting), then stay in _STAGE_RUNNING - no deadline, the
-    loop keeps heartbeating until a stop request preempts it or the
-    Arduino reports SAFE on its own."""
-    percent = active_test.request.target_percent
+    caller now (it's waiting), then stay in _STAGE_RUNNING - no deadline,
+    the loop keeps heartbeating until a stop or speed change preempts it,
+    or the Arduino reports SAFE on its own. Reports the speed the Arduino
+    itself confirmed: if it ignored an out-of-range speed change, that's
+    the old speed, never the one merely requested."""
+    percent = reported_percent
     logger.info("Arduino state: RUNNING - motor running continuously at %d%%.", percent)
     _record_result(
         state_dir,

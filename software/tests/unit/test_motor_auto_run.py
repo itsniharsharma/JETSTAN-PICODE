@@ -90,3 +90,38 @@ def test_an_operator_stop_is_not_overridden_by_auto_run(tmp_path, fast_auto_run)
         assert sum(w.startswith(b"RUN:") for w in port.written) == 1
     finally:
         port.stopped = True
+
+
+def test_a_speed_change_while_running_needs_no_stop_or_re_arm(tmp_path, fast_auto_run) -> None:
+    arduino = _StatefulArduino()
+    port = _start(tmp_path, arduino)
+    try:
+        assert _wait_until(lambda: arduino.state == "RUNNING" and arduino.percent == 70)
+
+        motor_control.write_run_request(tmp_path, 40)
+
+        assert _wait_until(lambda: arduino.percent == 40)
+        assert arduino.state == "RUNNING"
+        assert port.written.count(b"ARM\n") == 1  # straight RUN:40 - no stop, no new handshake
+        assert b"STOP\n" not in port.written
+        assert _wait_until(
+            lambda: (motor_control.read_motor_state(tmp_path) or {}).get("percent") == 40
+        )  # the confirmed state the dashboard reads
+    finally:
+        port.stopped = True
+
+
+def test_after_a_drop_out_auto_run_restores_the_last_requested_speed(tmp_path, fast_auto_run) -> None:
+    arduino = _StatefulArduino()
+    port = _start(tmp_path, arduino)
+    try:
+        assert _wait_until(lambda: arduino.state == "RUNNING" and arduino.percent == 70)
+        motor_control.write_run_request(tmp_path, 40)
+        assert _wait_until(lambda: arduino.percent == 40)
+
+        arduino.state, arduino.percent = "SAFE", 0  # watchdog trip / Arduino reset
+
+        assert _wait_until(lambda: arduino.state == "RUNNING")
+        assert arduino.percent == 40  # the operator's speed, not the 70% boot default
+    finally:
+        port.stopped = True

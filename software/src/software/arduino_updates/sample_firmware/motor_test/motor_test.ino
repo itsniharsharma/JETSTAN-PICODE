@@ -54,8 +54,10 @@
  *                                and only if 0 < percent <= MAX_TEST_PERCENT
  *                                and 0 < seconds <= MAX_TEST_DURATION_S -
  *                                otherwise ignored, state unchanged.
- *     RUN:<percent>           -> STATE:RUNNING:<percent>, only while ARMED
- *                                and only if 0 < percent <= MAX_RUN_PERCENT -
+ *     RUN:<percent>           -> STATE:RUNNING:<percent>, from ARMED, or while
+ *                                already running continuously (a speed
+ *                                change, no stop in between), and only if
+ *                                0 < percent <= MAX_RUN_PERCENT -
  *                                otherwise ignored, state unchanged. Runs
  *                                with no duration limit, but the
  *                                HOST_TIMEOUT_MS watchdog below still
@@ -146,8 +148,9 @@ int currentSpeedPercent = 0;
 // host-supplied value beyond them.
 const int MAX_TEST_PERCENT = 95;
 const int MAX_TEST_DURATION_S = 5;
-// Continuous RUN has no duration limit, so it gets its own, lower cap.
-const int MAX_RUN_PERCENT = 70;
+// Continuous RUN cap. 100% = the motor's full rated speed (the dashboard's
+// full gauge); lower this, as its own reviewed change, to restrict it.
+const int MAX_RUN_PERCENT = 100;
 const unsigned long HOST_TIMEOUT_MS = 3000;
 
 unsigned long lastHostTrafficMillis = 0;
@@ -321,8 +324,9 @@ void handleTestCommand(const char *args) {
 }
 
 void handleRunCommand(const char *args) {
-  if (safetyState != STATE_ARMED) {
-    return;  // RUN is only ever valid from ARMED - reject, no state change
+  bool speedChange = (safetyState == STATE_RUNNING && continuousRun);
+  if (safetyState != STATE_ARMED && !speedChange) {
+    return;  // RUN starts only from ARMED, or retargets a continuous run - reject otherwise
   }
 
   char *endPtr;

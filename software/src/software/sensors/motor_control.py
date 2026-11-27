@@ -115,14 +115,25 @@ MAX_TEST_TARGET_PERCENT = 95
 MIN_TEST_DURATION_SECONDS = 1
 MAX_TEST_DURATION_SECONDS = 5
 
-# Continuous run (`jetstan-ev run-motor`) - same request slot and the same
-# boot-invalidation/age protections as the bounded test, but the motor
-# keeps running until `jetstan-ev stop-motor`, or until the host stops
-# heartbeating (motor_test.ino's HOST_TIMEOUT_MS watchdog). MAX matches
-# motor_test.ino's own MAX_RUN_PERCENT, the real safety boundary.
+# Continuous run (`jetstan-ev run-motor`, the dashboard slider) - same
+# request slot and the same boot-invalidation/age protections as the
+# bounded test, but the motor keeps running until a stop, or until the
+# host stops heartbeating (motor_test.ino's HOST_TIMEOUT_MS watchdog). MAX
+# matches motor_test.ino's own MAX_RUN_PERCENT, the real safety boundary.
 DEFAULT_RUN_PERCENT = 70
 MIN_RUN_PERCENT = 1
-MAX_RUN_PERCENT = 70
+MAX_RUN_PERCENT = 100
+
+# The motor's speed at 100% duty - what the dashboard gauge's full circle
+# represents. Per motor, so configurable (MOTOR_MAX_RPM); PWM duty is not
+# measured RPM (there is no encoder), so rpm shown = percent x this.
+DEFAULT_MAX_RPM = 3350
+_ENV_MAX_RPM = "MOTOR_MAX_RPM"
+
+# Last motor state the Arduino itself reported (STATE:<name>:<percent>),
+# published by serial_telemetry.py for the dashboard to read - the
+# confirmed state, not merely what was last requested.
+MOTOR_STATE_FILENAME = "motor_state.json"
 
 MODE_TEST = "test"
 MODE_RUN = "run"
@@ -133,6 +144,43 @@ MODE_STOP = "stop"
 # connects - i.e. after every deploy, agent restart, or reboot - and
 # restarts it if it drops to SAFE. Unset keeps activation human-invoked.
 _ENV_AUTO_RUN_PERCENT = "MOTOR_AUTO_RUN_PERCENT"
+
+
+def max_rpm_from_env() -> int:
+    """MOTOR_MAX_RPM, or DEFAULT_MAX_RPM if unset/invalid."""
+    raw = os.environ.get(_ENV_MAX_RPM, "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_MAX_RPM
+    except ValueError:
+        logger.error("%s=%r is not a whole number; using %d.", _ENV_MAX_RPM, raw, DEFAULT_MAX_RPM)
+        return DEFAULT_MAX_RPM
+    return value if value > 0 else DEFAULT_MAX_RPM
+
+
+def write_motor_state(state_dir: Path, state: str, percent: int) -> None:
+    """Record a STATE line the Arduino just reported. Best-effort: a
+    failed write only means the dashboard shows the previous state a
+    little longer."""
+    try:
+        atomic_write(
+            state_dir / MOTOR_STATE_FILENAME,
+            json.dumps({"state": state, "percent": percent, "timestamp": time.time()}),
+        )
+    except OSError:
+        logger.debug("Could not write %s.", MOTOR_STATE_FILENAME, exc_info=True)
+
+
+def read_motor_state(state_dir: Path) -> Optional[dict]:
+    """The last state the Arduino reported, or ``None`` if none yet."""
+    try:
+        payload = json.loads((state_dir / MOTOR_STATE_FILENAME).read_text())
+        return {
+            "state": str(payload["state"]),
+            "percent": int(payload["percent"]),
+            "timestamp": float(payload["timestamp"]),
+        }
+    except (FileNotFoundError, json.JSONDecodeError, OSError, KeyError, TypeError, ValueError):
+        return None
 
 
 def auto_run_percent_from_env() -> Optional[int]:
